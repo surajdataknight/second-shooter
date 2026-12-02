@@ -1,4 +1,5 @@
 import os
+import shutil
 import threading
 
 import pytest
@@ -144,6 +145,27 @@ def test_repeat_import_is_safe(project, shoot):
     assert second.unchanged == len(shoot.truth)
     assert second.failed == len(shoot.broken)
     assert project.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == second.seen
+
+
+@pytest.mark.parametrize("deleted", ["cache/thumbs", "cache"])
+def test_deleted_thumbnail_folder_is_rebuilt(project, shoot, deleted):
+    run_import(project)
+    ids = {rel: r["photo_id"] for rel, r in files(project, "ok").items()}
+    shutil.rmtree(project.folder / deleted)
+    summary = run_import(project)
+    assert summary.failed == len(shoot.broken)
+    assert {rel: r["photo_id"] for rel, r in files(project, "ok").items()} == ids
+    assert all(project.thumb_path(sha).exists() for (sha,) in project.conn.execute("SELECT sha256 FROM photos"))
+
+
+def test_thumbnail_write_failure_is_not_a_decode_failure(project, shoot):
+    shutil.rmtree(project.folder / "cache")
+    (project.folder / "cache").write_text("not a folder")
+    summary = run_import(project)
+    assert summary.failed == summary.seen
+    errors = dict(summary.failures)
+    assert all(errors[rel].startswith("cannot save thumbnail") for rel in shoot.truth)
+    assert all(errors[rel].startswith("cannot decode") for rel in shoot.broken)
 
 
 def test_cancelled_import_resumes(project, shoot):

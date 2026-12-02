@@ -94,8 +94,8 @@ def scan(source: Path) -> list[Entry]:
     return entries
 
 
-def decode(data: bytes, thumb_path: Path) -> Decoded:
-    """read metadata, write an upright thumbnail and hash it."""
+def decode(data: bytes) -> tuple[Decoded, Image.Image]:
+    """read metadata, make an upright thumbnail and hash it."""
     im = Image.open(io.BytesIO(data))
     if im.format != "JPEG":
         raise ValueError(f"not a jpeg ({im.format})")
@@ -107,7 +107,12 @@ def decode(data: bytes, thumb_path: Path) -> Decoded:
     im.load()
     im = ImageOps.exif_transpose(im).convert("RGB")
     im.thumbnail((THUMB_PX, THUMB_PX), Image.Resampling.LANCZOS)
-    phash = str(imagehash.phash(im))
+    return Decoded(cap, width, height, str(imagehash.phash(im))), im
+
+
+def save_thumb(im: Image.Image, thumb_path: Path) -> None:
+    # the cache folder may have been deleted since the project was made
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = thumb_path.with_name(f"{thumb_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     im.save(tmp, "JPEG", quality=85)
     try:
@@ -116,7 +121,6 @@ def decode(data: bytes, thumb_path: Path) -> Decoded:
         tmp.unlink(missing_ok=True)
         if not thumb_path.exists():
             raise
-    return Decoded(cap, width, height, phash)
 
 
 def read_entry(entry: Entry, skip_decode: Callable[[str], bool], thumb_for: Callable[[str], Path]) -> Result:
@@ -131,9 +135,14 @@ def read_entry(entry: Entry, skip_decode: Callable[[str], bool], thumb_for: Call
     if skip_decode(sha):
         return Result(entry, sha)
     try:
-        return Result(entry, sha, decode(data, thumb_for(sha)))
+        decoded, thumb = decode(data)
     except Exception as e:  # any decoder failure marks the file as failed
         return Result(entry, sha, error=f"cannot decode: {e}")
+    try:
+        save_thumb(thumb, thumb_for(sha))
+    except Exception as e:
+        return Result(entry, sha, error=f"cannot save thumbnail: {e}")
+    return Result(entry, sha, decoded)
 
 
 def camera_folder(rel_path: str, source_name: str) -> str:
