@@ -1,9 +1,15 @@
-import pytest
+import json
 
-from second_shooter import grouping
+import pytest
+from PIL import Image
+
+from second_shooter import grouping, synthetic
 from second_shooter.grouping import Frame, Settings, group_frames, uncertain
 from second_shooter.importer import run_import
+from second_shooter.project import Project
 from second_shooter.synthetic import CAMERA_B_CORRECTION_S
+
+from .conftest import one_body_two_folders
 
 BASE = 0x0F0F0F0F0F0F0F0F
 
@@ -74,6 +80,23 @@ def test_unknown_method():
         group_frames([], "faces")
 
 
+def test_undated_frames_sit_by_file_number():
+    def f(pid, t, seq, path, lane=1):
+        return Frame(pid, lane, t, seq, BASE, path)
+
+    frames = [
+        f("a5", 0.0, 5, "card1/DSC_0005.jpg"), f("a7", 1.0, 7, "card1/DSC_0007.jpg"),
+        f("u6", None, 6, "card1/DSC_0006.jpg"),  # after the nearest lower number
+        f("u3", None, 3, "card1/DSC_0003.jpg"),  # no lower number: before the nearest higher
+        f("b2", 100.0, 2, "card2/DSC_0002.jpg"),
+        f("v5", None, 5, "card2/DSC_0005.jpg"),  # numbering restarted on card 2: its own card wins
+        f("w6", None, 6, "edits/DSC_0006.jpg"),  # no dated photo in its folder: the camera's other folders
+        f("x6", None, 6, "card1/DSC_0006.jpg", lane=2),  # a camera with no dated photo
+        f("n", None, None, "card1/final.jpg"),  # no file number
+    ]
+    assert grouping.anchors(frames) == {"u6": ("a5", 1), "u3": ("a5", -1), "v5": ("b2", 1), "w6": ("a5", 1)}
+
+
 # with the database
 
 
@@ -138,3 +161,114 @@ def test_clock_correction_moves_camera_b_without_regrouping(project):
     b = order.index(ids["cardB/DSC_0001.jpg"])
     # camera b has no subseconds, so its burst lands right before or after the pose it covers
     assert ids["cardA/DSC_0025.jpg"] in (order[b - 1], order[b + 1])
+
+
+def test_undated_photo_sits_by_its_burst_as_a_close_call(tmp_path):
+    src, t0 = tmp_path / "photos", 1_800_000_000.0
+
+    def save(folder, n, camera, t):
+        im = Image.new("RGB", (96, 64), (n * 37 % 256, n * 91 % 256, 90))
+        synthetic.save(im, src / folder / f"DSC_{n:04d}.jpg", camera, None if t is None else t0 + t, None, True)
+
+    for n in range(1, 11):  # bursts 1-5 and 6-10; frame 8 lost its time
+        save("cardA", n, ("Synthetic", "Body A", "A0001"), None if n == 8 else (n > 5) * 10 + (n - 1) % 5 * 0.5)
+    for n in range(1, 5):  # a second camera starts a burst between frames 6 and 7
+        save("cardB", n, ("Synthetic", "Body B", "B0002"), 10.2 + (n - 1) * 0.5)
+    (src / "phone").mkdir()
+    Image.new("RGB", (64, 64)).save(src / "phone" / "IMG_0001.jpg")  # no exif at all: nothing to sit by
+    project = Project.create(tmp_path / "project", src)
+    try:
+        conn = project.conn
+        run_import(project)
+        grouping.run_grouping(conn, "time")
+        ids = ids_by_path(project)
+        path = {pid: p for p, pid in ids.items()}
+
+        def sheet():
+            return [[path[p].split("/")[0] + " " + path[p][-8:-4] for p in g.photo_ids] for g in
+                    grouping.effective_groups(conn)]
+
+        a, b = "cardA ", "cardB "
+        assert sheet() == [
+            [a + "0001", a + "0002", a + "0003", a + "0004", a + "0005"],
+            [a + "0006", a + "0007", a + "0009", a + "0010"],
+            [a + "0008"],
+            [b + "0001", b + "0002", b + "0003", b + "0004"],
+            ["phone 0001"],
+        ]
+        calls = grouping.uncertain_neighbours(conn)
+        assert (ids["cardA/DSC_0007.jpg"], ids["cardA/DSC_0008.jpg"], "placed by its file number") \
+            in calls
+        assert not any(call[1] == ids["phone/IMG_0001.jpg"] for call in calls)
+
+        grouping.merge(conn, [ids["cardA/DSC_0008.jpg"], ids["cardA/DSC_0006.jpg"]])  # M on it
+        assert sheet()[1] == [a + "0006", a + "0007", a + "0008", a + "0009", a + "0010"]
+    finally:
+        project.close()
+
+
+# cameras joined by hand
+
+
+def twin_cameras(project):
+    return dict(project.conn.execute("SELECT label, camera_id FROM cameras"))
+
+
+def sizes(conn):
+    return sorted(len(g.photo_ids) for g in grouping.effective_groups(conn))
+
+
+def test_joined_cameras_share_a_lane_and_a_clock(tmp_path):
+    src = tmp_path / "photos"
+    one_body_two_folders(src)
+    project = Project.create(tmp_path / "project", src)
+    try:
+        conn = project.conn
+        run_import(project)
+        cams = twin_cameras(project)
+        ceremony, portraits = cams["Twin (cam1/ceremony)"], cams["Twin (cam1/portraits)"]
+        grouping.run_grouping(conn, "time")
+        assert sizes(conn) == [3, 3]  # one burst cut at the folder change
+
+        assert grouping.set_joins(conn, {portraits: ceremony})
+        assert not grouping.set_joins(conn, {portraits: ceremony})
+        gid = grouping.run_grouping(conn, "time")
+        assert sizes(conn) == [6]
+        lanes = json.loads(conn.execute("SELECT lanes FROM grouping_runs WHERE grouping_id = ?", (gid,)).fetchone()[0])
+        assert lanes == {str(ceremony): ceremony, str(portraits): ceremony}
+
+        grouping.set_clock_offset(conn, portraits, 30.0)
+        offsets = dict(conn.execute("SELECT camera_id, clock_offset_s FROM cameras"))
+        assert offsets == {ceremony: 30.0, portraits: 0.0}
+
+        one_body_two_folders(src, frames=range(6, 7))  # a later photo in the joined folder
+        run_import(project)
+        assert twin_cameras(project) == cams
+        grouping.run_grouping(conn, "time")
+        assert sizes(conn) == [7]
+
+        assert grouping.set_joins(conn, {portraits: None})
+        grouping.run_grouping(conn, "time")
+        assert sizes(conn) == [3, 4]
+    finally:
+        project.close()
+
+
+def test_joins_follow_chains_and_refuse_loops(project):
+    conn = project.conn
+    with conn:
+        ids = [
+            conn.execute("INSERT INTO cameras (key, label) VALUES (?, ?)", (k, k)).lastrowid for k in ("a", "b", "c")
+        ]
+    a, b, c = ids
+    grouping.set_joins(conn, {a: b, b: c})
+    assert grouping.camera_lanes(conn) == {a: c, b: c, c: c}
+    with pytest.raises(ValueError, match="^(b and c|c and b) are each set as the same camera as the other"):
+        grouping.set_joins(conn, {b: c, c: b})
+    with pytest.raises(ValueError, match="in a circle"):
+        grouping.set_joins(conn, {a: b, b: c, c: a})
+    with pytest.raises(ValueError, match="itself"):
+        grouping.set_joins(conn, {a: a})
+    assert grouping.camera_lanes(conn) == {a: c, b: c, c: c}  # a refused change leaves the joins as they were
+    grouping.set_joins(conn, {a: None, b: None, c: a})  # swap which camera leads
+    assert grouping.camera_lanes(conn) == {a: a, b: b, c: a}

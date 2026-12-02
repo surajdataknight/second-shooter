@@ -5,7 +5,7 @@ import pytest
 from PIL import Image
 
 from second_shooter import grouping, synthetic
-from second_shooter.importer import ImportJob, run_import
+from second_shooter.importer import ImportJob, camera_folder, run_import
 from second_shooter.project import Project
 
 from .conftest import tree_checksums
@@ -94,6 +94,45 @@ def test_bodies_without_serial_are_split_by_folder(tmp_path):
             sorted(f"{c}/SOL_{i:04d}.jpg" for c in ("cardC", "cardD") for i in range(3)),
             ["TWN_0100.jpg"],
         ])
+    finally:
+        project.close()
+
+
+@pytest.mark.parametrize(
+    "rel_path, source, folder",
+    [
+        ("cardA/x.jpg", "shoot", "cardA"),
+        ("cam1/DCIM/100CANON/x.jpg", "shoot", "cam1"),
+        ("cam1/DCIM/101CANON/x.jpg", "shoot", "cam1"),
+        ("100CANON/x.jpg", "DCIM", ""),
+        ("101canon/x.jpg", "dcim", ""),
+        ("JPG/cam1/x.jpg", "shoot", "JPG/cam1"),
+        ("day1/cam2/x.jpg", "shoot", "day1/cam2"),
+        ("phone/DCIM/Camera/x.jpg", "shoot", "phone/Camera"),
+        ("100CANON/x.jpg", "shoot", "100CANON"),
+        ("2024_WED/x.jpg", "shoot", "2024_WED"),
+        ("DCIM/cam1/x.jpg", "shoot", "cam1"),
+        ("x.jpg", "shoot", ""),
+    ],
+)
+def test_camera_folder_skips_only_what_the_camera_made(rel_path, source, folder):
+    assert camera_folder(rel_path, source) == folder
+
+
+def test_burst_across_a_new_camera_folder_stays_one_camera(tmp_path):
+    src = tmp_path / "DCIM"
+    t0 = 1_800_000_000.0
+    twin = ("Synthetic", "Twin", None)
+    for i, (folder, num) in enumerate([("100CANON", 998), ("100CANON", 999), ("101CANON", 1000), ("101CANON", 1001)]):
+        im = Image.new("RGB", (96, 64), (100, 100, 100))
+        synthetic.save(im, src / folder / f"IMG_{num:04d}.jpg", twin, t0 + i * 0.5, None, True)
+
+    project = Project.create(tmp_path / "project", src)
+    try:
+        run_import(project)
+        assert [r[0] for r in project.conn.execute("SELECT label FROM cameras")] == ["Twin"]
+        grouping.run_grouping(project.conn, "time")
+        assert [len(g.photo_ids) for g in grouping.effective_groups(project.conn)] == [4]
     finally:
         project.close()
 

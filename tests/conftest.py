@@ -3,9 +3,20 @@ import shutil
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from second_shooter import synthetic
 from second_shooter.project import Project
+
+TWIN = ("Synthetic", "Twin", None)
+
+
+def one_body_two_folders(src: Path, t0: float = 1_800_000_000.0, frames: range = range(6)) -> None:
+    """one camera with no serial number; its burst runs from one of the photographer's folders into another."""
+    for i in frames:
+        folder = "cam1/ceremony" if i < 3 else "cam1/portraits"
+        im = Image.new("RGB", (96, 64), (100 + i, 100, 100))
+        synthetic.save(im, src / folder / f"TWN_{i:04d}.jpg", TWIN, t0 + i * 0.5, None, True)
 
 
 @pytest.fixture(scope="session")

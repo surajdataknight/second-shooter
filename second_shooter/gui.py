@@ -36,6 +36,7 @@ CLOSE_CALL = "#f08c00"
 MANUAL = "#7048e8"
 SHEET_BG = "#26282b"
 TEXT = "#d8d8d8"
+OPEN_HINT = "Project > New... to choose a folder of photos, or Project > Open... for an existing project."
 
 
 @dataclass
@@ -55,7 +56,7 @@ REASONS = {
     "span": "new group: span limit",
     "bits_prev": "new group: looks different from the previous photo",
     "bits_first": "new group: looks different from the group's first photo",
-    "no_time": "no capture time",
+    "no_time": "a group of its own",
 }
 
 
@@ -122,7 +123,7 @@ class App:
         if project_folder is not None:
             self.open_project(project_folder)
         else:
-            self._hint("Project > New... to choose a folder of photos, or Project > Open... for an existing project.")
+            self._hint(OPEN_HINT)
 
     # building
 
@@ -152,7 +153,7 @@ class App:
         m.add_command(label="Regroup now", command=self.regroup)
         menu.add_cascade(label="Groups", menu=m)
         m = tk.Menu(menu, tearoff=False)
-        m.add_command(label="Camera clocks...", command=self.show_clocks)
+        m.add_command(label="Clocks and joins...", command=self.show_cameras)
         menu.add_cascade(label="Cameras", menu=m)
         self.root.config(menu=menu)
 
@@ -219,10 +220,16 @@ class App:
         self.stop_import(wait=True)
         self.job = None
         self.importing = False
+        if self.project is not None and self.project.folder == Path(folder).resolve():
+            # this window holds the project's lock; let go of it before opening the project again
+            self.project.close()
+            self.project = None
         try:
             project = Project.open(folder)
         except ProjectError as e:
             messagebox.showerror("Second Shooter", str(e))
+            if self.project is None:
+                self._hint(OPEN_HINT)
             return
         if self.project is not None:
             self.project.close()
@@ -327,9 +334,9 @@ class App:
 
     def _photo_query(self, where: str = "", args: tuple = ()):
         return self.project.conn.execute(
-            "SELECT p.photo_id, p.sha256, p.dt_original, p.subsec, c.label, "
+            "SELECT p.photo_id, p.sha256, p.dt_original, p.subsec, COALESCE(j.label, c.label) AS label, "
             "MIN(f.rel_path) AS path, COUNT(f.rel_path) AS copies "
-            "FROM photos p JOIN cameras c USING (camera_id) "
+            "FROM photos p JOIN cameras c USING (camera_id) LEFT JOIN cameras j ON j.camera_id = c.joined_to "
             "JOIN files f ON f.photo_id = p.photo_id AND f.status = 'ok' "
             f"{where} GROUP BY p.photo_id",
             args,
@@ -620,43 +627,91 @@ class App:
         text.insert("end", "\n".join(f"{r['rel_path']}    {r['error']}" for r in rows) or "None.")
         text.config(state="disabled")
 
-    def show_clocks(self) -> None:
+    def show_cameras(self) -> tk.Toplevel | None:
         if self.project is None:
-            return
+            return None
         conn = self.project.conn
         cams = conn.execute(
-            "SELECT c.camera_id, c.label, c.clock_offset_s, COUNT(p.photo_id) AS n "
+            "SELECT c.camera_id, c.label, c.clock_offset_s, c.joined_to, COUNT(p.photo_id) AS n "
             "FROM cameras c LEFT JOIN photos p USING (camera_id) GROUP BY c.camera_id ORDER BY c.camera_id"
         ).fetchall()
+        labels = [c["label"] for c in cams]
+        name = {
+            c["camera_id"]: c["label"] if labels.count(c["label"]) == 1 else f"{c['label']} [{c['camera_id']}]"
+            for c in cams
+        }
+        by_name = {v: k for k, v in name.items()}
+        own = {c["camera_id"]: f"{c['clock_offset_s']:g}" for c in cams}
+
         win = tk.Toplevel(self.root)
-        win.title("Camera clocks")
+        win.title("Cameras")
         frame = ttk.Frame(win, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(
             frame,
-            text="Seconds to add to each camera's capture times so the cameras line up.\n"
-                 "Find one moment both cameras caught and enter the difference.",
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-        entries = {}
-        for i, cam in enumerate(cams, start=1):
-            ttk.Label(frame, text=cam["label"]).grid(row=i, column=0, sticky="w", padx=(0, 12))
+            text="Clock fix: seconds to add to a camera's capture times so the cameras line up.\n"
+                 "Find one moment two cameras both caught and enter the difference.\n\n"
+                 "Same camera as: when one camera shows up twice (no serial number, photos in two folders),\n"
+                 "join it to the other one. They then share one clock fix and their bursts are grouped together.",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        for col, head in enumerate(("Camera", "Photos", "Clock fix (s)", "Same camera as")):
+            ttk.Label(frame, text=head, font=("Segoe UI", 9, "bold")).grid(row=1, column=col, sticky="w", padx=(0, 12))
+        clocks: dict[int, tk.StringVar] = {}
+        boxes: dict[int, ttk.Combobox] = {}
+        entries: dict[int, ttk.Entry] = {}
+
+        def follow(cid: int) -> None:
+            """a joined camera shows the clock fix of the camera it is joined to, greyed out."""
+            target = by_name.get(boxes[cid].get())
+            if target is None:
+                entries[cid].state(["!disabled"])
+                clocks[cid].set(own[cid])
+            else:
+                entries[cid].state(["disabled"])
+                clocks[cid].set(clocks[target].get() if target in clocks else own[target])
+
+        for i, cam in enumerate(cams, start=2):
+            cid = cam["camera_id"]
+            ttk.Label(frame, text=name[cid]).grid(row=i, column=0, sticky="w", padx=(0, 12), pady=1)
             ttk.Label(frame, text=f"{cam['n']} photos").grid(row=i, column=1, sticky="w", padx=(0, 12))
-            var = tk.StringVar(value=f"{cam['clock_offset_s']:g}")
-            ttk.Entry(frame, textvariable=var, width=12).grid(row=i, column=2, sticky="w")
-            entries[cam["camera_id"]] = var
+            clocks[cid] = tk.StringVar(value=own[cid])
+            entries[cid] = ttk.Entry(frame, textvariable=clocks[cid], width=12)
+            entries[cid].grid(row=i, column=2, sticky="w", padx=(0, 12))
+            entries[cid].bind("<KeyRelease>", lambda e: [follow(c) for c in boxes if by_name.get(boxes[c].get())])
+            others = [name[c["camera_id"]] for c in cams if c["camera_id"] != cid]
+            boxes[cid] = ttk.Combobox(frame, state="readonly", width=32, values=["—"] + others)
+            boxes[cid].set(name[cam["joined_to"]] if cam["joined_to"] in name else "—")
+            boxes[cid].grid(row=i, column=3, sticky="w")
+            boxes[cid].bind("<<ComboboxSelected>>", lambda e, cid=cid: follow(cid))
+        for cid in boxes:
+            follow(cid)
 
         def apply() -> None:
+            if self.importing:
+                messagebox.showinfo(
+                    "Second Shooter", "Wait for the import to finish, then press Apply again.", parent=win
+                )
+                return
+            joins = {cid: by_name.get(box.get()) for cid, box in boxes.items()}
             try:
-                values = {cid: float(var.get()) for cid, var in entries.items()}
+                seconds = {cid: float(clocks[cid].get()) for cid, target in joins.items() if target is None}
             except ValueError:
                 messagebox.showerror("Second Shooter", "Enter a number of seconds, e.g. -90 or 12.5", parent=win)
                 return
-            for cid, seconds in values.items():
-                grouping.set_clock_offset(conn, cid, seconds)
+            try:
+                joined = grouping.set_joins(conn, joins)
+            except ValueError as e:
+                messagebox.showerror("Second Shooter", str(e), parent=win)
+                return
+            for cid, value in seconds.items():
+                grouping.set_clock_offset(conn, cid, value)
             win.destroy()
+            if joined:
+                grouping.run_grouping(conn, self.method.get(), self._settings())
             self.reload()
 
-        ttk.Button(frame, text="Apply", command=apply).grid(row=len(cams) + 1, column=2, sticky="e", pady=(10, 0))
+        ttk.Button(frame, text="Apply", command=apply).grid(row=len(cams) + 2, column=3, sticky="e", pady=(10, 0))
+        return win
 
     def quit(self) -> None:
         self.stop_import(wait=True)

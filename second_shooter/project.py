@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_NAME = "project.sqlite"
+LOCK_NAME = "project.lock"
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -32,7 +34,8 @@ CREATE TABLE import_runs (
     files_missing   INTEGER NOT NULL DEFAULT 0
 );
 
--- one lane per camera body; clock_offset_s is added to its capture times
+-- one lane per camera body; clock_offset_s is added to its capture times.
+-- joined_to: set by hand when this is the same body as that camera; it then shares that camera's lane and clock
 CREATE TABLE cameras (
     camera_id      INTEGER PRIMARY KEY,
     key            TEXT NOT NULL UNIQUE,
@@ -40,13 +43,8 @@ CREATE TABLE cameras (
     model          TEXT,
     serial         TEXT,
     label          TEXT NOT NULL,
-    clock_offset_s REAL NOT NULL DEFAULT 0
-);
-
--- photos found under this shoot-relative folder belong to this camera
-CREATE TABLE camera_folders (
-    folder    TEXT PRIMARY KEY,
-    camera_id INTEGER NOT NULL REFERENCES cameras (camera_id)
+    clock_offset_s REAL NOT NULL DEFAULT 0,
+    joined_to      INTEGER REFERENCES cameras (camera_id)
 );
 
 -- one row per distinct file content
@@ -87,6 +85,7 @@ CREATE TABLE grouping_runs (
     settings      TEXT NOT NULL,
     hash_version  TEXT,
     clock_offsets TEXT NOT NULL,
+    lanes         TEXT,
     app_version   TEXT NOT NULL,
     active        INTEGER NOT NULL DEFAULT 0
 );
@@ -119,6 +118,17 @@ CREATE TABLE group_edits (
     undone_by INTEGER REFERENCES group_edits (edit_id)
 );
 """
+
+
+# steps that bring an older project's tables up to date, keyed by the version they start from
+UPGRADES = {
+    1: [
+        # cameras joined by hand replace the folder-to-camera table, which nothing filled
+        "ALTER TABLE cameras ADD COLUMN joined_to INTEGER REFERENCES cameras (camera_id)",
+        "ALTER TABLE grouping_runs ADD COLUMN lanes TEXT",
+        "DROP TABLE camera_folders",
+    ],
+}
 
 
 class ProjectError(Exception):
@@ -169,14 +179,67 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _upgrade(conn: sqlite3.Connection, version: int) -> None:
+    """all steps in one transaction, so an interrupted upgrade leaves the project as it was."""
+    if version == SCHEMA_VERSION:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        while version != SCHEMA_VERSION:
+            for statement in UPGRADES[version]:
+                conn.execute(statement)
+            version += 1
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+
+
+class FolderLock:
+    """held while a project is open, so a second window cannot open it too.
+
+    the system lets go of it when the holder closes the file or ends, even after a crash.
+    """
+
+    def __init__(self, path: Path):
+        self.fd: int | None = os.open(path, os.O_RDWR | os.O_CREAT)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self.fd)
+            self.fd = None
+            raise ProjectError("this project is already open in another window") from None
+
+    def release(self) -> None:
+        if self.fd is None:
+            return
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+        os.close(self.fd)
+        self.fd = None
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = Path(folder).resolve()
         self.db_path = self.folder / DB_NAME
         self.thumbs = self.folder / "cache" / "thumbs"
         self.exports = self.folder / "exports"
-        self.conn = connect(self.db_path)
-        self.source = Path(self.meta("source_root"))
+        self.lock = FolderLock(self.folder / LOCK_NAME)
+        self.conn: sqlite3.Connection | None = None
+        try:
+            self.conn = connect(self.db_path)
+            self.source = Path(self.meta("source_root"))
+        except BaseException:
+            self.close()
+            raise
 
     @classmethod
     def create(cls, folder: Path, source: Path) -> "Project":
@@ -209,13 +272,21 @@ class Project:
             raise ProjectError(f"no project in {folder}")
         project = cls(folder)
         version = int(project.meta("schema_version"))
-        if version != SCHEMA_VERSION:
+        if version not in UPGRADES and version != SCHEMA_VERSION:
             project.close()
             raise ProjectError(f"project schema {version} is not supported (expected {SCHEMA_VERSION})")
         repo = repo_root(project.folder)
         if repo is not None:
             project.close()
             raise ProjectError(f"the project folder must not be inside a code repository ({repo})")
+        try:
+            _upgrade(project.conn, version)
+        except sqlite3.Error as e:
+            project.close()
+            raise ProjectError(f"could not bring this project's tables up to date: {e}") from e
+        except BaseException:
+            project.close()
+            raise
         with project.conn:
             project.conn.execute(
                 "UPDATE import_runs SET status = 'interrupted' WHERE status = 'running'"
@@ -245,4 +316,6 @@ class Project:
         return self.thumbs / f"{sha256}.jpg"
 
     def close(self) -> None:
-        self.conn.close()
+        if self.conn is not None:
+            self.conn.close()
+        self.lock.release()

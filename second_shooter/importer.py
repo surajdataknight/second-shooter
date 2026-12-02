@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -30,6 +31,8 @@ THUMB_PX = 320
 HASH_VERSION = f"phash64/imagehash-{imagehash.__version__}/thumb{THUMB_PX}"
 COMMIT_EVERY_S = 0.5
 COMMIT_EVERY_N = 50
+# folder a camera makes inside DCIM: 100-999 plus five characters, e.g. 100CANON
+DCF_FOLDER = re.compile(r"^[1-9][0-9]{2}[A-Z0-9_]{5}$", re.IGNORECASE)
 
 EventSink = Callable[[str, dict], None]
 
@@ -133,20 +136,26 @@ def read_entry(entry: Entry, skip_decode: Callable[[str], bool], thumb_for: Call
         return Result(entry, sha, error=f"cannot decode: {e}")
 
 
+def camera_folder(rel_path: str, source_name: str) -> str:
+    """the photo's folder without the ones the camera made: DCIM and the numbered folders right inside it."""
+    parts = rel_path.split("/")[:-1]
+    keep = []
+    for i, name in enumerate(parts):
+        parent = parts[i - 1] if i else source_name
+        if name.lower() == "dcim" or (parent.lower() == "dcim" and DCF_FOLDER.match(name)):
+            continue
+        keep.append(name)
+    return "/".join(keep)
+
+
 class _Cameras:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, source_name: str):
         self.conn = conn
+        self.source_name = source_name
         self.by_key = {r["key"]: r["camera_id"] for r in conn.execute("SELECT key, camera_id FROM cameras")}
-        self.by_folder = {
-            r["folder"]: r["camera_id"] for r in conn.execute("SELECT folder, camera_id FROM camera_folders")
-        }
 
     def for_photo(self, cap: Capture, rel_path: str) -> int:
-        parts = rel_path.split("/")[:-1]
-        for i in range(len(parts), 0, -1):
-            folder = "/".join(parts[:i])
-            if folder in self.by_folder:
-                return self.by_folder[folder]
+        """the camera row for this photo; a camera joined to another by hand keeps its row, so new photos follow."""
         if cap.make or cap.model:
             key = f"{cap.make or ''}|{cap.model or ''}|{cap.serial or ''}"
             label = cap.model or cap.make
@@ -154,10 +163,11 @@ class _Cameras:
                 label += f" #{cap.serial[-4:]}"
         else:
             key, label = "unknown", "unknown camera"
-        if not cap.serial and parts:
-            # without a serial two bodies of one model look alike, so each top folder is its own camera
-            key += f"|{parts[0]}"
-            label += f" ({parts[0]})"
+        folder = camera_folder(rel_path, self.source_name)
+        if not cap.serial and folder:
+            # without a serial two bodies of one model look alike, so each folder is its own camera
+            key += f"|{folder}"
+            label += f" ({folder})"
         if key not in self.by_key:
             cur = self.conn.execute(
                 "INSERT INTO cameras (key, make, model, serial, label) VALUES (?, ?, ?, ?, ?)",
@@ -222,7 +232,7 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
     }
     by_sha = {r["sha256"]: r["photo_id"] for r in conn.execute("SELECT sha256, photo_id FROM photos")}
     taken_ids = set(by_sha.values())
-    cameras = _Cameras(conn)
+    cameras = _Cameras(conn, Path(project.source).name)
 
     todo, unchanged = [], []
     for e in entries:

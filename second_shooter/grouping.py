@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
@@ -29,7 +30,7 @@ class Settings:
 @dataclass
 class Frame:
     photo_id: str
-    camera_id: int
+    lane: int  # the photo's camera, or the camera it was joined to
     capture_s: float | None
     seq_no: int | None
     phash: int
@@ -75,13 +76,13 @@ def group_frames(frames: list[Frame], method: str, settings: Settings = Settings
         raise ValueError(f"unknown method {method!r}")
     lanes: dict[int, list[Frame]] = defaultdict(list)
     for f in frames:
-        lanes[f.camera_id].append(f)
+        lanes[f.lane].append(f)
     members: list[Member] = []
     group_no = 0
-    for camera_id in sorted(lanes):
+    for lane in sorted(lanes):
         first = prev = None
         pos = 0
-        for f in sorted(lanes[camera_id], key=lane_order):
+        for f in sorted(lanes[lane], key=lane_order):
             if f.capture_s is None:
                 group_no += 1
                 members.append(Member(f.photo_id, group_no, 0, None, None, None, "no_time"))
@@ -139,18 +140,56 @@ def uncertain(
     return out
 
 
+def folder_of(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def anchors(frames: list[Frame]) -> dict[str, tuple[str, int]]:
+    """undated frame -> (the dated frame it sits by, 1 after it or -1 before it), found by file number.
+
+    the dated frame of the same lane and folder with the nearest lower file number, else the nearest higher one;
+    a folder with no dated frame of that lane uses the lane's other folders. frames without a file number get none.
+    """
+    pools: dict[tuple, list[Frame]] = defaultdict(list)
+    for f in frames:
+        if f.capture_s is not None and f.seq_no is not None:
+            pools[f.lane, folder_of(f.path)].append(f)
+            pools[f.lane, None].append(f)
+    for pool in pools.values():
+        pool.sort(key=lambda f: (f.seq_no, f.capture_s, f.path))
+    numbers = {key: [f.seq_no for f in pool] for key, pool in pools.items()}
+    out = {}
+    for u in frames:
+        if u.capture_s is not None or u.seq_no is None:
+            continue
+        key = (u.lane, folder_of(u.path))
+        if key not in pools:
+            key = (u.lane, None)
+            if key not in pools:
+                continue
+        pool, nums = pools[key], numbers[key]
+        i = bisect_right(nums, u.seq_no)
+        if i:
+            out[u.photo_id] = (pool[bisect_left(nums, nums[i - 1])].photo_id, 1)
+        else:
+            out[u.photo_id] = (pool[0].photo_id, -1)
+    return out
+
+
 # database side
 
 
 def load_frames(conn: sqlite3.Connection) -> list[Frame]:
     """photos with at least one readable file present."""
     rows = conn.execute(
-        "SELECT p.photo_id, p.camera_id, p.capture_s, p.seq_no, p.phash, MIN(f.rel_path) AS path "
-        "FROM photos p JOIN files f ON f.photo_id = p.photo_id AND f.status = 'ok' "
+        "SELECT p.photo_id, COALESCE(c.joined_to, c.camera_id) AS lane, p.capture_s, p.seq_no, p.phash, "
+        "MIN(f.rel_path) AS path "
+        "FROM photos p JOIN cameras c USING (camera_id) "
+        "JOIN files f ON f.photo_id = p.photo_id AND f.status = 'ok' "
         "GROUP BY p.photo_id"
     )
     return [
-        Frame(r["photo_id"], r["camera_id"], r["capture_s"], r["seq_no"], int(r["phash"], 16), r["path"])
+        Frame(r["photo_id"], r["lane"], r["capture_s"], r["seq_no"], int(r["phash"], 16), r["path"])
         for r in rows
     ]
 
@@ -159,13 +198,18 @@ def run_grouping(
     conn: sqlite3.Connection, method: str = "time+phash", settings: Settings = Settings(), activate: bool = True
 ) -> int:
     members = group_frames(load_frames(conn), method, settings)
-    offsets = {str(r["camera_id"]): r["clock_offset_s"] for r in conn.execute("SELECT * FROM cameras")}
+    lanes = camera_lanes(conn)
+    own = dict(conn.execute("SELECT camera_id, clock_offset_s FROM cameras"))
+    offsets = {str(cid): own[lane] for cid, lane in lanes.items()}
     versions = sorted(r[0] for r in conn.execute("SELECT DISTINCT hash_version FROM photos"))
     with conn:
         gid = conn.execute(
-            "INSERT INTO grouping_runs (created_at, method, settings, hash_version, clock_offsets, app_version) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (now_iso(), method, json.dumps(asdict(settings)), ",".join(versions), json.dumps(offsets), __version__),
+            "INSERT INTO grouping_runs (created_at, method, settings, hash_version, clock_offsets, lanes, "
+            "app_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                now_iso(), method, json.dumps(asdict(settings)), ",".join(versions), json.dumps(offsets),
+                json.dumps({str(cid): lane for cid, lane in lanes.items()}), __version__,
+            ),
         ).lastrowid
         conn.executemany(
             "INSERT INTO auto_members (grouping_id, photo_id, group_no, pos, gap_s, bits_prev, bits_first, reason) "
@@ -197,11 +241,22 @@ def uncertain_neighbours(conn: sqlite3.Connection, grouping_id: int | None = Non
     if gid is None:
         return []
     run = conn.execute("SELECT method, settings FROM grouping_runs WHERE grouping_id = ?", (gid,)).fetchone()
-    return uncertain(stored_members(conn, gid), run["method"], Settings(**json.loads(run["settings"])))
+    members = stored_members(conn, gid)
+    calls = uncertain(members, run["method"], Settings(**json.loads(run["settings"])))
+    near = anchors(load_frames(conn))
+    calls += [
+        (near[m.photo_id][0], m.photo_id, "placed by its file number")
+        for m in members
+        if m.reason == "no_time" and m.photo_id in near
+    ]
+    return calls
 
 
 def effective_groups(conn: sqlite3.Connection, grouping_id: int | None = None) -> list[Group]:
-    """automatic groups with the user's manual groups laid over them, in display order."""
+    """automatic groups with the user's manual groups laid over them, in display order.
+
+    a photo with no capture time sits by the photo its file number puts it next to (see anchors), else at the end.
+    """
     gid = grouping_id or active_grouping(conn)
     frames = {f.photo_id: f for f in load_frames(conn)}
     auto = {}
@@ -209,10 +264,12 @@ def effective_groups(conn: sqlite3.Connection, grouping_id: int | None = None) -
         auto = dict(conn.execute("SELECT photo_id, group_no FROM auto_members WHERE grouping_id = ?", (gid,)))
     manual = dict(conn.execute("SELECT photo_id, mgroup FROM manual_groups"))
     offsets = dict(conn.execute("SELECT camera_id, clock_offset_s FROM cameras"))
+    near = anchors(list(frames.values()))
 
     def order(f: Frame) -> tuple:
-        t = None if f.capture_s is None else f.capture_s + offsets.get(f.camera_id, 0.0)
-        return (t is None, t if t is not None else math.inf, f.camera_id, f.seq_no is None, f.seq_no or 0, f.path)
+        timed = frames[near[f.photo_id][0]] if f.photo_id in near else f
+        t = None if timed.capture_s is None else timed.capture_s + offsets.get(f.lane, 0.0)
+        return (t is None, t if t is not None else math.inf, f.lane, f.seq_no is None, f.seq_no or 0, f.path)
 
     buckets: dict[tuple, list[Frame]] = defaultdict(list)
     for pid, f in frames.items():
@@ -226,7 +283,23 @@ def effective_groups(conn: sqlite3.Connection, grouping_id: int | None = None) -
     groups = [
         Group(key, [f.photo_id for f in sorted(fs, key=order)], key[0] == "m") for key, fs in buckets.items()
     ]
-    groups.sort(key=lambda g: order(frames[g.photo_ids[0]]))
+    timed = sorted(
+        (g for g in groups if any(frames[p].capture_s is not None for p in g.photo_ids)),
+        key=lambda g: order(frames[g.photo_ids[0]]),
+    )
+    index = {pid: i for i, g in enumerate(timed) for pid in g.photo_ids}
+
+    def place(g: Group) -> tuple:
+        """an undated group goes right after (or before) the group holding the photo it sits by."""
+        first = g.photo_ids[0]
+        if first in index:
+            return (index[first], 0, 0, ())
+        if first in near:
+            anchor, side = near[first]
+            return (index[anchor], side, frames[first].seq_no, ())
+        return (len(timed), 0, 0, order(frames[first]))
+
+    groups.sort(key=place)
     return groups
 
 
@@ -275,6 +348,60 @@ def merge(conn: sqlite3.Connection, photo_ids: list[str]) -> int:
     return _record_edit(conn, "merge", {pid: m for g in chosen.values() for pid in g.photo_ids})
 
 
+# cameras
+
+
+def camera_lanes(conn: sqlite3.Connection) -> dict[int, int]:
+    """each camera's lane: the camera it was joined to, or itself."""
+    return dict(conn.execute("SELECT camera_id, COALESCE(joined_to, camera_id) FROM cameras"))
+
+
+def set_joins(conn: sqlite3.Connection, joins: dict[int, int | None]) -> bool:
+    """say which cameras are one body: camera -> the camera it is the same as, or None for a lane of its own.
+
+    a chain is followed to its end (a -> b and b -> c put a and b in c's lane). returns whether a lane changed;
+    group again after a change.
+    """
+    rows = conn.execute("SELECT camera_id, joined_to, label FROM cameras").fetchall()
+    current = {r["camera_id"]: r["joined_to"] for r in rows}
+    label = {r["camera_id"]: r["label"] for r in rows}
+    for cid, target in joins.items():
+        if cid not in current or (target is not None and target not in current):
+            raise ValueError(f"no camera {cid if cid not in current else target}")
+        if target == cid:
+            raise ValueError(f"{label[cid]} cannot be the same camera as itself")
+    wanted = current | joins
+
+    def end(cid: int) -> int:
+        path = [cid]
+        while wanted[cid] is not None:
+            cid = wanted[cid]
+            if cid in path:
+                loop = [label[c] for c in path[path.index(cid):]]
+                said = (
+                    f"{loop[0]} and {loop[1]} are each set as the same camera as the other" if len(loop) == 2
+                    else f"{', '.join(loop)} are set as the same camera as each other in a circle"
+                )
+                raise ValueError(f"{said}. Set one of them to —.")
+            path.append(cid)
+        return cid
+
+    flat = {}
+    for cid in wanted:
+        lane = end(cid)
+        flat[cid] = None if lane == cid else lane
+    changes = [(target, cid) for cid, target in flat.items() if current[cid] != target]
+    if changes:
+        with conn:
+            conn.executemany("UPDATE cameras SET joined_to = ? WHERE camera_id = ?", changes)
+    return bool(changes)
+
+
 def set_clock_offset(conn: sqlite3.Connection, camera_id: int, seconds: float) -> None:
+    """a joined camera shares its lane's clock, so the fix goes to the lane."""
     with conn:
-        conn.execute("UPDATE cameras SET clock_offset_s = ? WHERE camera_id = ?", (seconds, camera_id))
+        conn.execute(
+            "UPDATE cameras SET clock_offset_s = ? "
+            "WHERE camera_id = (SELECT COALESCE(joined_to, camera_id) FROM cameras WHERE camera_id = ?)",
+            (seconds, camera_id),
+        )
