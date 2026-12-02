@@ -31,6 +31,9 @@ THUMB_PX = 320
 HASH_VERSION = f"phash64/imagehash-{imagehash.__version__}/thumb{THUMB_PX}"
 COMMIT_EVERY_S = 0.5
 COMMIT_EVERY_N = 50
+# the first files of a run are committed one at a time, so the first screen of tiles
+# (10 x 5 in a window that fills a 1920 x 1080 screen) fills as the files are read
+COMMIT_FIRST_ONE_BY_ONE = 50
 # folder a camera makes inside DCIM: 100-999 plus five characters, e.g. 100CANON
 DCF_FOLDER = re.compile(r"^[1-9][0-9]{2}[A-Z0-9_]{5}$", re.IGNORECASE)
 
@@ -108,6 +111,11 @@ def decode(data: bytes) -> tuple[Decoded, Image.Image]:
     im = ImageOps.exif_transpose(im).convert("RGB")
     im.thumbnail((THUMB_PX, THUMB_PX), Image.Resampling.LANCZOS)
     return Decoded(cap, width, height, str(imagehash.phash(im))), im
+
+
+def warm_up() -> None:
+    """load what hashing needs ahead of the first photo: imagehash loads scipy on its first call."""
+    imagehash.phash(Image.new("L", (64, 64)))
 
 
 def save_thumb(im: Image.Image, thumb_path: Path) -> None:
@@ -320,6 +328,7 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
     cancelled = False
     pending: deque = deque()
     queued: list[tuple[str, dict]] = []
+    written = 0
     last_commit = time.monotonic()
     it = iter(todo)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -342,7 +351,12 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
             submit_next()
             queued.append(write(res))
             done += 1
-            if len(queued) >= COMMIT_EVERY_N or time.monotonic() - last_commit >= COMMIT_EVERY_S:
+            written += 1
+            if (
+                written <= COMMIT_FIRST_ONE_BY_ONE
+                or len(queued) >= COMMIT_EVERY_N
+                or time.monotonic() - last_commit >= COMMIT_EVERY_S
+            ):
                 conn.execute("COMMIT")
                 for kind, data in queued:
                     emit(kind, data)

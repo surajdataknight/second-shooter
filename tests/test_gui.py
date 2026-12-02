@@ -1,10 +1,11 @@
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk
 
 import pytest
 
-from second_shooter import grouping, gui
+from second_shooter import grouping, gui, importer
 from second_shooter.gui import App
 from second_shooter.project import Project
 
@@ -63,6 +64,52 @@ def test_window_imports_groups_and_edits(root, project, shoot):
     pump(root, app)
     assert app.project.conn.execute("SELECT COUNT(*) FROM grouping_runs").fetchone()[0] == runs
     assert len(app.sheet) == groups_before
+    app.quit()
+
+
+def pictures(app):
+    return [i for i in app.canvas.find_all() if app.canvas.type(i) == "image"]
+
+
+def test_first_photo_shows_while_the_rest_is_still_being_read(root, project, shoot, monkeypatch):
+    # every file but the first waits until the end of the test, and no batch is due for an hour,
+    # so a picture can only show if the first photo is committed on its own
+    first = importer.scan(shoot.root)[0].rel_path
+    gate = threading.Event()
+    read_entry = importer.read_entry
+
+    def held(entry, *args):
+        if entry.rel_path != first:
+            gate.wait(30)
+        return read_entry(entry, *args)
+
+    monkeypatch.setattr(importer, "read_entry", held)
+    monkeypatch.setattr(importer, "COMMIT_EVERY_S", 3600)
+    folder = project.folder
+    project.close()
+    app = App(root, folder)
+    # the root is withdrawn, so give the sheet a window-sized area to draw in
+    app.canvas.winfo_width = lambda: 1280
+    app.canvas.winfo_height = lambda: 760
+    try:
+        end = time.time() + 20
+        while not pictures(app) and time.time() < end:
+            root.update()
+            time.sleep(0.01)
+        assert app.importing
+        assert len(app.photos) == 1 and len(pictures(app)) == 1
+    finally:
+        gate.set()
+    pump(root, app)
+    assert len(app.photos) == len(shoot.truth) - len(shoot.copies)
+    app.quit()
+
+
+def test_window_loads_the_hash_library_at_start(root, monkeypatch):
+    called = threading.Event()
+    monkeypatch.setattr(importer, "warm_up", called.set)
+    app = App(root)
+    assert called.wait(5)
     app.quit()
 
 

@@ -19,7 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from . import grouping
+from . import grouping, importer
 from .grouping import Group, Settings
 from .importer import ImportJob
 from .project import Project, ProjectError
@@ -89,6 +89,8 @@ class ThumbLoader:
 
 class App:
     def __init__(self, root: tk.Tk, project_folder: Path | None = None):
+        # loads while the user picks a folder, so the first photo of an import is not held up by it
+        threading.Thread(target=importer.warm_up, name="warm-up", daemon=True).start()
         self.root = root
         self.project: Project | None = None
         self.job: ImportJob | None = None

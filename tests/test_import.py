@@ -1,11 +1,12 @@
 import os
 import shutil
+import sqlite3
 import threading
 
 import pytest
 from PIL import Image
 
-from second_shooter import grouping, synthetic
+from second_shooter import grouping, importer, synthetic
 from second_shooter.importer import ImportJob, camera_folder, run_import
 from second_shooter.project import Project
 
@@ -229,6 +230,29 @@ def test_changed_and_deleted_files(project, shoot):
     assert now["cardA/DSC_0056.jpg"]["status"] == "missing"
     present = {f.photo_id for f in grouping.load_frames(project.conn)}
     assert old["cardA/DSC_0056.jpg"]["photo_id"] not in present
+
+
+def test_first_files_are_committed_one_at_a_time(project, shoot, monkeypatch):
+    monkeypatch.setattr(importer, "COMMIT_FIRST_ONE_BY_ONE", 3)
+    monkeypatch.setattr(importer, "COMMIT_EVERY_S", 3600)
+    monkeypatch.setattr(importer, "COMMIT_EVERY_N", 1000)
+    reader = sqlite3.connect(project.db_path)
+    done, visible = [], []
+
+    def on_event(kind, data):
+        if kind == "progress":
+            done.append(data["done"])
+        elif kind == "photo":
+            # the window reads each announced photo on its own connection
+            row = reader.execute("SELECT 1 FROM photos WHERE photo_id = ?", (data["photo_id"],)).fetchone()
+            visible.append(row is not None)
+
+    try:
+        summary = run_import(project, on_event=on_event)
+    finally:
+        reader.close()
+    assert done == [0, 1, 2, 3, summary.seen]
+    assert visible and all(visible)
 
 
 def test_background_job_reports_events(project, shoot):
