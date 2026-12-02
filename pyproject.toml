@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "second-shooter"
+version = "0.1.0"
+description = "Offline culling for photo shoots: group bursts, compare frames, export keepers."
+requires-python = ">=3.11"
+dependencies = [
+    "pillow>=10.0",
+    "imagehash>=4.3",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["second_shooter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
