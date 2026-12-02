@@ -1,0 +1,53 @@
+:root {
+  --sheet: #26282b;
+  --text: #d8d8d8;
+  --tile: #1b1c1e;
+  --tile-edge: #3a3d41;
+  --rule: #44474b;
+  --cursor: #2f7de1;
+  --close-call: #f08c00;
+  --manual: #7048e8;
+  font: 12px "Segoe UI", system-ui, sans-serif;
+}
+
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: var(--sheet); user-select: none; }
+
+#sheet { flex: 1; position: relative; overflow-y: auto; overflow-x: hidden; outline: none; }
+#canvas { position: relative; contain: strict; width: 100%; }
+#hint { position: absolute; left: 24px; top: 24px; color: var(--text); font-size: 16px; }
+
+.header {
+  position: absolute; left: 0; top: 0; height: 24px; box-sizing: border-box;
+  margin-top: 2px; padding-top: 3px; border-top: 1px solid var(--rule);
+  color: var(--text); white-space: pre; overflow: hidden; text-overflow: ellipsis;
+}
+.header.manual { color: var(--manual); }
+
+.tile {
+  position: absolute; left: 0; top: 0; width: 168px; height: 168px; box-sizing: border-box;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--tile); border: 1px solid var(--tile-edge);
+}
+.tile img { max-width: 100%; max-height: 100%; display: block; }
+.tile .copies { position: absolute; right: 4px; top: 2px; color: white; }
+.tile.close::before {
+  content: ""; position: absolute; left: -6px; top: -1px; bottom: -1px; width: 3px; background: var(--close-call);
+}
+.tile.cursor { outline: 3px solid var(--cursor); outline-offset: 0; z-index: 1; }
+
+footer { background: #f0f0f0; color: #000; padding: 3px 8px; border-top: 1px solid #d9d9d9; }
+#status, #detail { min-height: 16px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+#detail { color: #555555; }
+
+dialog { font: inherit; border: 1px solid #a0a0a0; padding: 12px; background: #f0f0f0; color: #000; }
+dialog::backdrop { background: rgba(0, 0, 0, 0.25); }
+dialog h1 { font-size: 13px; margin: 0 0 8px; }
+dialog p { margin: 0 0 10px; }
+#failed-dialog { width: 740px; }
+#failed-list { height: 260px; overflow: auto; margin: 0; padding: 4px; background: #fff; border: 1px solid #c8c8c8; font: 12px Consolas, monospace; user-select: text; }
+#cameras-dialog th { text-align: left; padding-right: 12px; }
+#cameras-dialog td { padding: 1px 12px 1px 0; }
+#cameras-dialog select { min-width: 16em; }
+.buttons { display: flex; justify-content: flex-end; gap: 8px; margin: 10px 0 0; }
+.buttons button { min-width: 75px; }

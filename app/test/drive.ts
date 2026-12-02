@@ -1,0 +1,402 @@
+// drives the real window for tests/test_window.py: starts it the way the app does, presses keys and menu items,
+// reads what the page shows, and writes what it saw to a json file.
+//     electron build/test/drive.js --args=FILE     (FILE: json with scenario, out, userData, engine, ...)
+
+import { app, type BrowserWindow } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import { registerScheme, start, type Dialogs, type Running } from '../src/main/app.js';
+import type { EngineCommand } from '../src/main/engine.js';
+
+interface Args {
+  scenario: string;
+  out: string;
+  userData: string;
+  engine: EngineCommand;
+  project?: string | null;
+  show?: boolean;
+  folders?: string[]; // answers to the folder pickers, in order
+  gate?: string; // first_photo: the file that lets the held engine go on
+  target?: string; // sheet: the photo to split at
+  join?: [string, string]; // cameras: camera name -> the camera it is the same as
+  rows?: number; // scroll_speed: how many screens to scroll
+}
+
+interface Snapshot {
+  state: string;
+  pending: string;
+  status: string;
+  detail: string;
+  hint: string | null;
+  title: string;
+  cursor: string | null;
+  tiles: number;
+  pictures: number;
+}
+
+const argFile = process.argv.find((a) => a.startsWith('--args='))!.slice('--args='.length);
+const args: Args = JSON.parse(fs.readFileSync(argFile, 'utf8'));
+app.setPath('userData', args.userData);
+registerScheme();
+
+const messages: { type: string; text: string }[] = [];
+const asked: string[] = [];
+let beeps = 0;
+const consoleLines: string[] = [];
+const answers = [...(args.folders ?? [])];
+const dialogs: Dialogs = {
+  async pickFolder(_win, title) {
+    asked.push(title);
+    return answers.shift() ?? null;
+  },
+  async message(_win, type, text) {
+    messages.push({ type, text });
+  },
+  beep() {
+    beeps += 1;
+  },
+};
+
+let run: Running;
+let win: BrowserWindow;
+const out: Record<string, unknown> = { scenario: args.scenario };
+
+const js = <T>(code: string): Promise<T> => win.webContents.executeJavaScript(code, true);
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function until(code: string, timeoutMs = 30_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (await js<boolean>(`Boolean(${code})`)) return;
+    await sleep(20);
+  }
+  throw new Error(`timed out waiting for: ${code}`);
+}
+
+const idle = (timeoutMs = 60_000): Promise<void> =>
+  until("document.body.dataset.state === 'idle' && document.body.dataset.pending === '0'", timeoutMs);
+
+async function snap(): Promise<Snapshot> {
+  return js<Snapshot>(`(() => {
+    const hint = document.getElementById('hint');
+    const cur = document.querySelector('.tile.cursor');
+    return {
+      state: document.body.dataset.state, pending: document.body.dataset.pending,
+      status: document.getElementById('status').textContent, detail: document.getElementById('detail').textContent,
+      hint: hint.hidden ? null : hint.textContent, title: document.title,
+      cursor: cur ? cur.dataset.pid : null,
+      tiles: document.querySelectorAll('.tile').length,
+      pictures: [...document.querySelectorAll('.tile img')].filter((i) => i.complete && i.naturalWidth > 0).length,
+    };
+  })()`);
+}
+
+// a key press the way the keyboard sends it; waits until the page has handled it and its request has returned
+async function key(keyCode: string, modifiers: ('control' | 'shift')[] = []): Promise<void> {
+  const before = await js<number>('window.__keys');
+  const wc = win.webContents;
+  wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+  if (keyCode.length === 1) wc.sendInputEvent({ type: 'char', keyCode, modifiers });
+  wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+  await until(`window.__keys > ${before}`, 5_000);
+  await until("document.body.dataset.pending === '0'", 30_000);
+}
+
+async function click(selector: string): Promise<void> {
+  const r = await js<{ x: number; y: number } | null>(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+  })()`);
+  if (r === null) throw new Error(`nothing to click: ${selector}`);
+  const wc = win.webContents;
+  wc.sendInputEvent({ type: 'mouseDown', x: r.x, y: r.y, button: 'left', clickCount: 1 });
+  wc.sendInputEvent({ type: 'mouseUp', x: r.x, y: r.y, button: 'left', clickCount: 1 });
+  await sleep(50);
+  await until("document.body.dataset.pending === '0'");
+}
+
+async function menu(id: string): Promise<void> {
+  const item = run.menu.getMenuItemById(id);
+  if (item === null) throw new Error(`no menu item ${id}`);
+  item.click();
+  await sleep(50);
+  await until("document.body.dataset.pending === '0'");
+}
+
+// scrolls through the whole sheet and lists every tile and header the page drew on the way
+async function scan(): Promise<{ order: string[]; groupOf: Record<string, number>; headers: { text: string; manual: boolean }[] }> {
+  return js(`(() => {
+    const s = document.getElementById('sheet');
+    const keep = s.scrollTop;
+    const order = [], groupOf = {}, headers = [];
+    for (let top = 0; ; top += Math.max(1, s.clientHeight - 200)) {
+      s.scrollTop = top;
+      s.dispatchEvent(new Event('scroll'));
+      for (const t of document.querySelectorAll('.tile')) {
+        order[Number(t.dataset.i)] = t.dataset.pid;
+        groupOf[t.dataset.pid] = Number(t.dataset.g);
+      }
+      for (const h of document.querySelectorAll('.header')) {
+        headers[Number(h.dataset.g)] = { text: h.textContent, manual: h.classList.contains('manual') };
+      }
+      if (s.scrollTop + s.clientHeight >= s.scrollHeight - 1) break;
+    }
+    s.scrollTop = keep;
+    s.dispatchEvent(new Event('scroll'));
+    return { order, groupOf, headers };
+  })()`);
+}
+
+async function shot(name: string): Promise<void> {
+  // the last change must be painted first; a hidden window does not paint at all
+  await js('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+  const img = await win.webContents.capturePage();
+  fs.writeFileSync(path.join(path.dirname(args.out), `${name}.png`), img.toPNG());
+}
+
+const groupsIn = (status: string): number => Number(/(\d+) groups/.exec(status)?.[1] ?? NaN);
+
+const scenarios: Record<string, () => Promise<void>> = {
+  // import, keys, mouse, split and merge, failed files, reopen
+  async sheet() {
+    await idle();
+    const first = await snap();
+    const s = await scan();
+    out.first = first;
+    out.scan = s;
+    const moves: Record<string, string | null> = {};
+    await key('Home');
+    moves.home = (await snap()).cursor;
+    await key('Right');
+    moves.right = (await snap()).cursor;
+    await key('PageDown');
+    moves.pagedown = (await snap()).cursor;
+    await key('Down');
+    moves.down = (await snap()).cursor;
+    await key('End');
+    moves.end = (await snap()).cursor;
+    await key('Home');
+    await key('n');
+    moves.next_close_call = (await snap()).cursor;
+    moves.next_close_call_marked = String(await js('Boolean(document.querySelector(".tile.cursor.close"))'));
+    await key('Home');
+    await click(`.tile[data-i="2"]`);
+    moves.click = (await snap()).cursor;
+    await key('Home');
+    const beepsBefore = beeps;
+    await key('m'); // the first group has no group above
+    moves.merge_first_beeps = String(beeps - beepsBefore);
+    out.moves = moves;
+
+    await key('Home');
+    for (let i = 0; i < s.order.length && (await snap()).cursor !== args.target; i++) await key('Right');
+    const before = await snap();
+    await key('s');
+    const split = await snap();
+    const after = await scan();
+    const g = after.groupOf[args.target!];
+    const i = after.order.indexOf(args.target!);
+    const splitHeader = { ...after.headers[g], starts: i > 0 && after.groupOf[after.order[i - 1]] !== g };
+    await key('m');
+    const merged = await snap();
+    out.edit = { before, split, splitHeader, merged, groups: [groupsIn(before.status), groupsIn(split.status), groupsIn(merged.status)] };
+
+    await menu('failed');
+    out.failed = await js(`(() => {
+      const d = document.getElementById('failed-dialog');
+      return { open: d.open, text: document.getElementById('failed-list').textContent };
+    })()`);
+    await key('s'); // the sheet ignores keys while a dialog is open
+    out.keyInDialog = (await snap()).status;
+    await js("document.getElementById('failed-dialog').close()");
+
+    await menu('open');
+    await until("document.body.dataset.state === 'importing' || document.body.dataset.pending === '0'");
+    await idle();
+    out.reopened = await snap();
+    out.asked = asked;
+    await shot('sheet');
+  },
+
+  // the first photo of an import shows while the engine holds back the rest
+  async first_photo() {
+    await until('document.querySelectorAll(".tile img").length > 0 && [...document.querySelectorAll(".tile img")].some((i) => i.complete && i.naturalWidth > 0)', 20_000);
+    out.early = await snap();
+    fs.writeFileSync(args.gate!, 'go');
+    await idle();
+    out.done = await snap();
+  },
+
+  // a project open in another window is refused and the window stays empty
+  async refused() {
+    const end = Date.now() + 15_000;
+    while (messages.length === 0 && Date.now() < end) await sleep(20);
+    await until("document.body.dataset.pending === '0'");
+    out.view = await snap();
+  },
+
+  // the cameras dialog joins one body seen in two folders, and the sheet regroups
+  async cameras() {
+    await idle();
+    out.before = await scan();
+    await menu('cameras');
+    const [who, target] = args.join!;
+    const row = `#cameras-rows tr:has(td.name)`;
+    out.dialog = await js(`(() => {
+      const rows = [...document.querySelectorAll(${JSON.stringify(row)})];
+      const mine = rows.find((r) => r.querySelector('.name').textContent === ${JSON.stringify(who)});
+      const box = mine.querySelector('select');
+      const option = [...box.options].find((o) => o.text === ${JSON.stringify(target)});
+      box.value = option.value;
+      box.dispatchEvent(new Event('change'));
+      const theirs = rows.find((r) => r.querySelector('.name').textContent === ${JSON.stringify(target)});
+      return {
+        open: document.getElementById('cameras-dialog').open,
+        names: rows.map((r) => r.querySelector('.name').textContent),
+        disabled: mine.querySelector('input').disabled,
+        shows: mine.querySelector('input').value,
+        theirs: theirs.querySelector('input').value,
+      };
+    })()`);
+    await js("document.getElementById('cameras-apply').click()");
+    await until("!document.getElementById('cameras-dialog').open", 10_000);
+    await idle();
+    out.after = await scan();
+    out.view = await snap();
+  },
+
+  // the other menu items and their keys: new project, rescan, stop, the grouping method, regroup, open
+  async menus() {
+    await until("document.body.dataset.state === 'none' && document.body.dataset.pending === '0'");
+    out.empty = await snap();
+    await key('N', ['control']);
+    await until("document.body.dataset.state !== 'none'", 10_000);
+    await idle();
+    out.created = await snap();
+    await key('F5');
+    await idle();
+    out.rescanned = await snap();
+    await menu('stop'); // nothing to stop: changes nothing
+    const checked = (): Record<string, boolean> => ({
+      time: run.menu.getMenuItemById('method:time')!.checked,
+      phash: run.menu.getMenuItemById('method:time+phash')!.checked,
+    });
+    out.radio_at_start = checked();
+    await menu('method:time');
+    await idle();
+    out.time = { status: (await snap()).status, radio: checked() };
+    await menu('regroup');
+    await idle();
+    await menu('method:time+phash');
+    await idle();
+    out.phash = { status: (await snap()).status, radio: checked() };
+    await key('O', ['control']); // the picker is cancelled: nothing changes
+    await sleep(200);
+    await until("document.body.dataset.pending === '0'");
+    out.cancelled = await snap();
+    out.asked = asked;
+  },
+
+  // opens the project and waits; the test ends the window from outside
+  async hold() {
+    await idle();
+    out.view = await snap();
+    out.main_pid = process.pid;
+    out.engine_pid = run.engine.pid;
+    out.saved = true;
+    fs.writeFileSync(args.out, JSON.stringify(out, null, 1));
+    await sleep(120_000);
+  },
+
+  // a picture of the window after the import, for a look by eye
+  async shot() {
+    await idle();
+    await key('Home');
+    await key('n');
+    out.view = await snap();
+    await shot('shot');
+  },
+
+  // frame times while the sheet scrolls smoothly through the whole shoot
+  async scroll_speed() {
+    await idle(600_000);
+    out.view = await snap();
+    // chrome's own account of each slow frame: script, style and layout, or neither (the page was not busy)
+    await js(`window.__loaf = [];
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          window.__loaf.push({ at: e.startTime, ms: e.duration, blocking: e.blockingDuration,
+            render: e.renderStart ? e.startTime + e.duration - e.renderStart : 0,
+            layout: e.styleAndLayoutStart ? e.startTime + e.duration - e.styleAndLayoutStart : 0,
+            scripts: e.scripts.map((x) => ({ ms: Math.round(x.duration), what: x.invoker, src: x.sourceFunctionName })) });
+        }
+      }).observe({ type: 'long-animation-frame' });`);
+    out.frames = await js(`new Promise((resolve) => {
+      const s = document.getElementById('sheet');
+      const times = [];
+      let last = performance.now();
+      const start = last;
+      const end = s.scrollHeight - s.clientHeight;
+      const speed = 2000 / 1000; // px per ms
+      let blank = 0;
+      const blanks = [];
+      function step(now) {
+        times.push(now - last);
+        last = now;
+        s.scrollTop = Math.min(end, (now - start) * speed);
+        // pictures in view that are not drawn yet
+        const top = s.scrollTop, bottom = top + s.clientHeight;
+        const imgs = [...document.querySelectorAll('.tile img')].filter((i) => {
+          const b = i.parentElement.getBoundingClientRect(), v = s.getBoundingClientRect();
+          return b.bottom > v.top && b.top < v.bottom;
+        });
+        const missing = imgs.filter((i) => !(i.complete && i.naturalWidth > 0)).length;
+        if (missing) blanks.push([times.length - 1, missing]);
+        blank = Math.max(blank, missing);
+        if (s.scrollTop >= end) resolve({ count: times.length, times, blank, blanks, height: s.scrollHeight, start, loaf: window.__loaf });
+        else requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    })`);
+    out.metrics = app.getAppMetrics().map((p) => ({ type: p.type, mb: Math.round(p.memory.workingSetSize / 1024) }));
+  },
+};
+
+async function main(): Promise<void> {
+  const scenario = scenarios[args.scenario];
+  if (scenario === undefined) throw new Error(`no scenario ${args.scenario}`);
+  run = await start({ engine: args.engine, project: args.project ?? null, show: args.show ?? false, dialogs });
+  win = run.window;
+  win.webContents.on('console-message', (e) => consoleLines.push(`${e.level}: ${e.message}`));
+  await run.loaded;
+  // counts key presses after the page's own handler has run
+  await js("window.__keys = 0; window.__seen = []; window.addEventListener('keydown', (e) => { window.__keys += 1; window.__seen.push([e.key, e.code, e.defaultPrevented]); })");
+  out.visibility = await js('document.visibilityState');
+  await scenario();
+}
+
+main()
+  .catch(async (err: unknown) => {
+    out.error = err instanceof Error ? err.stack ?? err.message : String(err);
+    try {
+      out.at_error = await snap();
+    } catch {
+      // the page itself may be gone
+    }
+  })
+  .finally(async () => {
+    out.console = consoleLines;
+    out.messages = messages;
+    try {
+      out.keys_seen = await js('window.__seen');
+    } catch {
+      // the page may be gone
+    }
+    out.beeps = beeps;
+    out.saved = true;
+    fs.writeFileSync(args.out, JSON.stringify(out, null, 1));
+    win?.close();
+    setTimeout(() => app.quit(), 100);
+  });

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Second Shooter</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="sheet"><div id="canvas"></div><div id="hint" hidden></div></main>
+<footer>
+  <div id="status"></div>
+  <div id="detail"></div>
+</footer>
+
+<dialog id="failed-dialog">
+  <h1>Files that could not be read</h1>
+  <pre id="failed-list"></pre>
+  <form method="dialog" class="buttons"><button>Close</button></form>
+</dialog>
+
+<dialog id="cameras-dialog">
+  <h1>Cameras</h1>
+  <p>Clock fix: seconds to add to a camera's capture times so the cameras line up.<br>
+     Find one moment two cameras both caught and enter the difference.</p>
+  <p>Same camera as: when one camera shows up twice (no serial number, photos in two folders),<br>
+     join it to the other one. They then share one clock fix and their bursts are grouped together.</p>
+  <table>
+    <thead><tr><th>Camera</th><th>Photos</th><th>Clock fix (s)</th><th>Same camera as</th></tr></thead>
+    <tbody id="cameras-rows"></tbody>
+  </table>
+  <div class="buttons"><button id="cameras-close" type="button">Close</button><button id="cameras-apply" type="button">Apply</button></div>
+</dialog>
+
+<script type="module" src="js/renderer/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "second-shooter-window",
+  "version": "0.1.0",
+  "private": true,
+  "description": "the second shooter window: electron, with the python engine as its child process",
+  "license": "Apache-2.0",
+  "main": "build/src/main/index.js",
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js && npm run build",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json"
+  },
+  "devDependencies": {
+    "electron": "45.6.0",
+    "typescript": "7.0.2"
+  }
+}

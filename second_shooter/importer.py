@@ -386,12 +386,13 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
 
 
 class ImportJob:
-    """runs an import on a background thread; events arrive on a queue as (kind, data)."""
+    """runs an import on a background thread; events arrive on a queue as (kind, data), or go to on_event."""
 
-    def __init__(self, project: Project, workers: int | None = None):
+    def __init__(self, project: Project, workers: int | None = None, on_event: EventSink | None = None):
         self.project = project
         self.workers = workers
         self.events: queue.Queue = queue.Queue()
+        self.on_event: EventSink = on_event or (lambda kind, data: self.events.put((kind, data)))
         self.cancel = threading.Event()
         self.summary: ImportSummary | None = None
         self.error: BaseException | None = None
@@ -403,12 +404,10 @@ class ImportJob:
 
     def _run(self) -> None:
         try:
-            self.summary = run_import(
-                self.project, self.cancel, lambda kind, data: self.events.put((kind, data)), self.workers
-            )
+            self.summary = run_import(self.project, self.cancel, self.on_event, self.workers)
         except BaseException as e:
             self.error = e
-            self.events.put(("error", {"error": str(e)}))
+            self.on_event("error", {"error": str(e)})
 
     def stop(self) -> None:
         self.cancel.set()
