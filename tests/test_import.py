@@ -4,7 +4,7 @@ import threading
 import pytest
 from PIL import Image
 
-from second_shooter import grouping
+from second_shooter import grouping, synthetic
 from second_shooter.importer import ImportJob, run_import
 from second_shooter.project import Project
 
@@ -67,6 +67,35 @@ def test_cameras_are_separate_lanes(project):
     run_import(project)
     labels = sorted(r[0] for r in project.conn.execute("SELECT label FROM cameras"))
     assert labels == ["Body A #0001", "Body B #0002"]
+
+
+def test_bodies_without_serial_are_split_by_folder(tmp_path):
+    src = tmp_path / "photos"
+    t0 = 1_800_000_000.0
+    twin, solo = ("Synthetic", "Twin", None), ("Synthetic", "Solo", "S0009")
+    for i in range(3):
+        for folder, shade, lag in (("cardC", 60, 0.0), ("cardD", 190, 0.25)):
+            im = Image.new("RGB", (96, 64), (shade, shade, shade))
+            synthetic.save(im, src / folder / f"TWN_{i:04d}.jpg", twin, t0 + i * 0.5 + lag, None, True)
+            synthetic.save(im, src / folder / f"SOL_{i:04d}.jpg", solo, t0 + 60 + i * 0.5 + lag, None, True)
+    synthetic.save(Image.new("RGB", (96, 64)), src / "TWN_0100.jpg", twin, t0 + 300, None, True)
+
+    project = Project.create(tmp_path / "project", src)
+    try:
+        run_import(project)
+        labels = sorted(r[0] for r in project.conn.execute("SELECT label FROM cameras"))
+        assert labels == ["Solo #0009", "Twin", "Twin (cardC)", "Twin (cardD)"]
+        grouping.run_grouping(project.conn, "time")
+        path_of = {r["photo_id"]: r["rel_path"] for r in files(project).values()}
+        groups = sorted(sorted(path_of[p] for p in g.photo_ids) for g in grouping.effective_groups(project.conn))
+        assert groups == sorted([
+            [f"cardC/TWN_{i:04d}.jpg" for i in range(3)],
+            [f"cardD/TWN_{i:04d}.jpg" for i in range(3)],
+            sorted(f"{c}/SOL_{i:04d}.jpg" for c in ("cardC", "cardD") for i in range(3)),
+            ["TWN_0100.jpg"],
+        ])
+    finally:
+        project.close()
 
 
 def test_repeat_import_is_safe(project, shoot):

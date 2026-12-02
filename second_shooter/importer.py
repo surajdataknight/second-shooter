@@ -154,6 +154,10 @@ class _Cameras:
                 label += f" #{cap.serial[-4:]}"
         else:
             key, label = "unknown", "unknown camera"
+        if not cap.serial and parts:
+            # without a serial two bodies of one model look alike, so each top folder is its own camera
+            key += f"|{parts[0]}"
+            label += f" ({parts[0]})"
         if key not in self.by_key:
             cur = self.conn.execute(
                 "INSERT INTO cameras (key, make, model, serial, label) VALUES (?, ?, ?, ?, ?)",
