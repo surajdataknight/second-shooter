@@ -104,7 +104,7 @@ export class ContactSheet {
     }
   }
 
-  // shows a refusal the way the old window did; true when the reply carried a result
+  // shows a refusal by its kind: busy on the status line, bell as a beep, the rest in a box; true on a result
   async settle<T>(r: Reply<T>, ok: (v: T) => void): Promise<boolean> {
     if (r.ok) {
       ok(r.result);

@@ -111,7 +111,7 @@ def test_window_imports_groups_and_edits(electron, project, shoot, tmp_path):
     assert order == [pid for g in groups for pid in g.photo_ids]
     assert len(order) == len(set(order)) == expected == len(set(ids.values()))
     assert groups_in(first["status"]) == len(groups) == len(r["scan"]["headers"])
-    # the cursor stays on the first photo the import showed, as in the old window
+    # the cursor stays on the first photo the import showed
     assert first["cursor"] == ids[importer.scan(shoot.root)[0].rel_path] and first["state"] == "idle"
 
     m = r["moves"]
