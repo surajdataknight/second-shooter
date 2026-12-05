@@ -19,6 +19,19 @@ def one_body_two_folders(src: Path, t0: float = 1_800_000_000.0, frames: range =
         synthetic.save(im, src / folder / f"TWN_{i:04d}.jpg", TWIN, t0 + i * 0.5, None, True)
 
 
+def save_with_preview(
+    picture: Image.Image, path: Path, camera: tuple[str, str, str | None], when: float, orientation: int = 1
+) -> Image.Image:
+    """the picture with the exif synthetic.save writes, then a smaller preview of another scene after it, as many
+    sony and nikon bodies write their jpegs; pillow reads such a file as mpo. returns the preview."""
+    synthetic.save(picture, path, camera, when, "+05:30", True, orientation)
+    with Image.open(path) as im:
+        exif = im.info["exif"]
+    preview = synthetic.background(2).resize((480, 320))
+    picture.save(path, "MPO", save_all=True, append_images=[preview], quality=88, exif=exif)
+    return preview
+
+
 @pytest.fixture(scope="session")
 def shoot_template(tmp_path_factory) -> synthetic.Shoot:
     return synthetic.make_shoot(tmp_path_factory.mktemp("template") / "photos")

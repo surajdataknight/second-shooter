@@ -100,7 +100,8 @@ def scan(source: Path) -> list[Entry]:
 def decode(data: bytes) -> tuple[Decoded, Image.Image]:
     """read metadata, make an upright thumbnail and hash it."""
     im = Image.open(io.BytesIO(data))
-    if im.format != "JPEG":
+    # many cameras add a preview after the picture, which pillow reads as mpo; frame 0 is the picture itself
+    if im.format not in ("JPEG", "MPO"):
         raise ValueError(f"not a jpeg ({im.format})")
     width, height = im.size
     cap = read_capture(im.getexif())

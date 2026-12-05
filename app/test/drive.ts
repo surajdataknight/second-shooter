@@ -23,6 +23,7 @@ interface Args {
   burst?: string; // review: the first photo of a group of three or more
   rotated?: string; // review: a photo stored on its side (exif orientation 6)
   single?: string; // review: a photo alone in its group
+  photo?: string; // compare_one: the photo to open
 }
 
 interface Snapshot {
@@ -412,6 +413,14 @@ const scenarios: Record<string, () => Promise<void>> = {
     while (shown.length === 0 && Date.now() < end) await sleep(20);
     out.exported = { choices, shown, view: await snap() };
     await shot('review');
+  },
+
+  // one photo opened in the compare view
+  async compare_one() {
+    await idle();
+    await goTo(args.photo!);
+    await key('Enter');
+    out.view = await shown2();
   },
 
   // the first photo of an import shows while the engine holds back the rest

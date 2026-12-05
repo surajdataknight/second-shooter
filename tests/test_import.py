@@ -10,7 +10,7 @@ from second_shooter import grouping, importer, synthetic
 from second_shooter.importer import ImportJob, camera_folder, run_import
 from second_shooter.project import Project
 
-from .conftest import tree_checksums
+from .conftest import save_with_preview, tree_checksums
 
 
 def files(project, status=None):
@@ -63,6 +63,36 @@ def test_orientation_and_missing_time(project, shoot):
     assert undated["capture_s"] is None and undated["dt_original"] is None
     assert rows["cardB/DSC_0001.jpg"]["subsec"] is None
     assert rows["cardA/DSC_0002.jpg"]["time_offset"] == "+05:30"
+
+
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_jpeg_with_a_built_in_preview_is_read_from_its_picture(tmp_path, orientation):
+    src = tmp_path / "photos"
+    picture = synthetic.background(1)
+    camera, when = ("Sony", "ILCE-TEST", "1234567"), 1_800_000_000.25
+    synthetic.save(picture, src / "plain.jpg", camera, when, "+05:30", True, orientation)
+    preview = save_with_preview(picture, src / "DSC00001.JPG", camera, when, orientation)
+    synthetic.save(preview, src / "preview.jpg", camera, when, "+05:30", True, orientation)
+    with Image.open(src / "DSC00001.JPG") as im:
+        assert (im.format, im.n_frames) == ("MPO", 2)
+
+    p = Project.create(tmp_path / "project", src)
+    try:
+        summary = run_import(p)
+        assert summary.failures == []
+        rows = {
+            r["rel_path"]: r
+            for r in p.conn.execute("SELECT f.rel_path, p.* FROM files f JOIN photos p USING (photo_id)")
+        }
+        mpo, plain = rows["DSC00001.JPG"], rows["plain.jpg"]
+        same = ("camera_id", "width", "height", "orientation", "dt_original", "subsec", "time_offset", "capture_s", "phash")
+        assert [mpo[c] for c in same] == [plain[c] for c in same]
+        assert (mpo["width"], mpo["height"]) == ((1200, 800) if orientation == 1 else (800, 1200))
+        assert mpo["phash"] != rows["preview.jpg"]["phash"]
+        with Image.open(p.thumb_path(mpo["sha256"])) as a, Image.open(p.thumb_path(plain["sha256"])) as b:
+            assert a.size == b.size and a.tobytes() == b.tobytes()
+    finally:
+        p.close()
 
 
 def test_cameras_are_separate_lanes(project):

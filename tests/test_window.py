@@ -20,11 +20,11 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from second_shooter import grouping, importer
+from second_shooter import grouping, importer, synthetic
 from second_shooter.__main__ import APP, WindowMissing, electron_path
 from second_shooter.project import Project, ProjectError
 
-from .conftest import one_body_two_folders, tree_checksums
+from .conftest import one_body_two_folders, save_with_preview, tree_checksums
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the app is built for windows")
 
@@ -321,6 +321,26 @@ def test_keep_compare_undo_and_export_in_the_window(electron, project, shoot, tm
     finally:
         p.close()
     assert tree_checksums(shoot.root) == before  # the originals were only read
+    assert not any("Uncaught" in line for line in r["console"])
+
+
+def test_compare_view_shows_the_picture_not_the_built_in_preview(electron, tmp_path):
+    src = tmp_path / "photos"
+    save_with_preview(synthetic.background(1), src / "DSC00001.JPG", ("Sony", "ILCE-TEST", "1234567"), 1.8e9, 6)
+    p = Project.create(tmp_path / "project", src)
+    try:
+        assert importer.run_import(p).failures == []
+        grouping.run_grouping(p.conn)
+        (pid,) = [r[0] for r in p.conn.execute("SELECT photo_id FROM files")]
+    finally:
+        p.close()
+
+    r = drive(electron, tmp_path, "compare_one", tmp_path / "project", photo=pid)
+    assert r["exit"] == 0 and r["messages"] == []
+    left = r["view"]["left"]
+    assert (left["pid"], left["loaded"]) == (pid, "yes")
+    # the 1200 x 800 picture the right way up, not the 480 x 320 preview
+    assert (left["nw"], left["nh"]) == (800, 1200)
     assert not any("Uncaught" in line for line in r["console"])
 
 
