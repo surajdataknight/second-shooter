@@ -1,10 +1,10 @@
 // the contact sheet: thumbnails per group under a header, filled in while the import runs.
 // keys: arrows move, page up/down jump a group, home/end, s splits the group at the current photo,
-// m merges the current group with the one above, n jumps to the next close call.
+// m merges the current group with the one above, n jumps to the next close call, k keeps or unkeeps the photo.
 // only the tiles in view are in the page, so a shoot of thousands of photos scrolls and holds little memory
 
 import type {
-  Command, Commands, EngineEvent, Member, Method, Opened, PhotoInfo, Reply, Sheet, SheetGroup, ShooterApi,
+  Command, Commands, Edited, EngineEvent, Member, Method, Opened, PhotoInfo, Reply, Sheet, SheetGroup, ShooterApi,
 } from '../shared/protocol.js';
 import { detailText, headerText, statusText, type Shown } from './text.js';
 
@@ -56,6 +56,9 @@ export class ContactSheet {
   importDone = 0;
   failed = 0;
   cursor: string | null = null;
+  keeps = new Set<string>();
+  // told after the groups or the keep marks change (the compare view listens)
+  changed: () => void = () => undefined;
 
   // layout
   private items: Item[] = [];
@@ -152,6 +155,7 @@ export class ContactSheet {
     this.incoming = [];
     this.members = {};
     this.closeCalls = {};
+    this.keeps = new Set();
     this.cursor = null;
     this.importing = false;
     this.failed = 0;
@@ -165,9 +169,11 @@ export class ContactSheet {
     this.closeCalls = s.close_calls;
     this.groups = s.groups;
     this.method = s.method;
+    this.keeps = new Set(s.keeps);
     this.thumbRound += 1;
     this.relayout();
     this.updateStatus();
+    this.changed();
   }
 
   importStarted(): void {
@@ -339,7 +345,7 @@ export class ContactSheet {
     el.style.transform = `translate(${PAD}px, ${it.y}px)`;
     el.style.width = `${this.width - 2 * PAD}px`;
     el.classList.toggle('manual', g.manual);
-    el.textContent = headerText(g, this.photos);
+    el.textContent = headerText(g, this.photos, this.keeps);
   }
 
   private makeTile(pid: string): HTMLElement {
@@ -377,6 +383,7 @@ export class ContactSheet {
     el.style.transform = `translate(${x}px, ${y}px)`;
     el.classList.toggle('close', pid in this.closeCalls);
     el.classList.toggle('cursor', pid === this.cursor);
+    el.classList.toggle('kept', this.keeps.has(pid));
     const img = el.querySelector('img');
     if (img !== null && img.hidden && info !== undefined && el.dataset.round !== String(this.thumbRound)) {
       img.hidden = false;
@@ -441,6 +448,12 @@ export class ContactSheet {
     if (this.order.length) this.setCursor(this.order.at(index)!);
   }
 
+  // the photos of the group a photo is shown in, in order; null when it is not on the sheet
+  groupFor(pid: string): string[] | null {
+    const gi = this.groupOf.get(pid);
+    return gi === undefined ? null : [...this.shown[gi].photo_ids];
+  }
+
   // editing
 
   private editable(): boolean {
@@ -466,6 +479,60 @@ export class ContactSheet {
     }
     const above = this.shown[gi - 1].photo_ids[0];
     await this.settle(await this.call('merge', { photo_ids: [this.cursor!, above] }), (s) => this.loadSheet(s));
+  }
+
+  // keep marks: allowed during an import, they do not depend on the groups
+  async toggleKeep(pid: string | null = this.cursor): Promise<void> {
+    if (this.project === null || pid === null) return;
+    const r = await this.call('keep', { photo_id: pid, kept: !this.keeps.has(pid) });
+    await this.settle(r, (k) => this.setKept(k.kept));
+  }
+
+  private setKept(kept: Record<string, boolean>): void {
+    for (const [pid, on] of Object.entries(kept)) {
+      if (on) this.keeps.add(pid);
+      else this.keeps.delete(pid);
+    }
+    this.version += 1;
+    this.render();
+    this.updateStatus();
+    this.changed();
+  }
+
+  async undo(redo = false): Promise<void> {
+    if (this.project === null) return;
+    const r = await this.call(redo ? 'redo' : 'undo', {});
+    await this.settle(r, (e) => this.edited(e, redo ? 'Redone' : 'Undone'));
+  }
+
+  private edited(e: Edited, verb: string): void {
+    if (e.sheet !== null) this.loadSheet(e.sheet);
+    else this.setKept(e.kept);
+    // the cursor goes to the photo the change was about, unless it is on one of them already
+    const here = e.photo_ids.filter((p) => this.index.has(p)).sort((a, b) => this.index.get(a)! - this.index.get(b)!);
+    if (here.length && (this.cursor === null || !here.includes(this.cursor))) this.setCursor(here[0]);
+    this.note(`${verb}: ${e.what}`);
+  }
+
+  async exportKeepers(): Promise<void> {
+    if (this.project === null) return;
+    const r = await this.call('export', {});
+    if (!r.ok) {
+      await this.settle(r, () => undefined);
+      return;
+    }
+    const x = r.result;
+    const name = x.file.split(/[\\/]/).pop()!;
+    const n = x.missing.length;
+    let text = `${x.rows} kept photo${x.rows === 1 ? '' : 's'} written to ${name}, in the project's exports folder.`;
+    if (n) {
+      const list = x.missing.slice(0, 10).join('\n') + (n > 10 ? `\n... and ${n - 10} more` : '');
+      text += `\n\n${n} of them ${n === 1 ? 'was' : 'were'} not found on disk, so the file marks ${n === 1 ? 'it' : 'them'} `
+        + `missing, at the path last seen:\n${list}`;
+    }
+    this.note(`Exported ${x.rows} keeper${x.rows === 1 ? '' : 's'} to ${name}`);
+    const pick = await this.api.choose(n ? 'warning' : 'info', text, ['Show in folder', 'OK']);
+    if (pick === 0) await this.api.showFile(x.file);
   }
 
   nextCloseCall(): void {
@@ -509,6 +576,7 @@ export class ContactSheet {
         groups: this.groups.length,
         closeCalls: Object.keys(this.closeCalls).length,
         failed: this.failed,
+        kept: this.keeps.size,
       });
     }
     this.updateDetail();

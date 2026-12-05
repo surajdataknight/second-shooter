@@ -13,6 +13,8 @@ const api: ShooterApi = {
   },
   pickFolder: (title, near) => ipcRenderer.invoke('pick-folder', title, near),
   message: (type, text) => ipcRenderer.invoke('message', type, text),
+  choose: (type, text, buttons) => ipcRenderer.invoke('choose', type, text, buttons),
+  showFile: (file) => ipcRenderer.invoke('show-file', file),
   beep: () => ipcRenderer.send('beep'),
   initialProject: () => ipcRenderer.invoke('initial-project'),
 };

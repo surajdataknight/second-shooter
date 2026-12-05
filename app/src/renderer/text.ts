@@ -20,13 +20,15 @@ export interface Shown {
   incoming: boolean;
 }
 
-export function headerText(g: Shown, photos: Map<string, PhotoInfo>): string {
+export function headerText(g: Shown, photos: Map<string, PhotoInfo>, keeps: Set<string>): string {
   if (g.incoming) return `Importing: ${g.photo_ids.length} new photos (grouped when the import ends)`;
   const infos = g.photo_ids.map((p) => photos.get(p)).filter((i): i is PhotoInfo => i !== undefined);
   const cams = [...new Set(infos.map((i) => i.camera))].sort();
   const when = infos.find((i) => i.when !== 'no capture time')?.when ?? 'no capture time';
   const n = g.photo_ids.length;
   const parts = [`${n} photo${n !== 1 ? 's' : ''}`, when, cams.join(' + ')];
+  const kept = g.photo_ids.filter((p) => keeps.has(p)).length;
+  if (kept) parts.push(`${kept} kept`);
   if (g.manual) parts.push('set by you');
   return parts.join(SEP);
 }
@@ -40,6 +42,7 @@ export interface Counts {
   groups: number;
   closeCalls: number;
   failed: number;
+  kept: number;
 }
 
 export function statusText(c: Counts): string {
@@ -50,6 +53,7 @@ export function statusText(c: Counts): string {
     parts.push(`${c.groups} groups`);
     parts.push(`${c.closeCalls} close call${c.closeCalls === 1 ? '' : 's'} (N)`);
   }
+  if (c.kept) parts.push(`${c.kept} kept (Ctrl+E exports them)`);
   if (c.failed) parts.push(`${c.failed} could not be read`);
   return parts.join(SEP);
 }

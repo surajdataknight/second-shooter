@@ -5,6 +5,7 @@ sends key and mouse input, clicks menu items, answers its dialogs and writes wha
 file. the window must be installed (cd app; npm ci); these tests build it first, so they test the current code.
 """
 
+import csv
 import ctypes
 import hashlib
 import json
@@ -17,12 +18,13 @@ import time
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from second_shooter import grouping, importer
 from second_shooter.__main__ import APP, WindowMissing, electron_path
 from second_shooter.project import Project, ProjectError
 
-from .conftest import one_body_two_folders
+from .conftest import one_body_two_folders, tree_checksums
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the app is built for windows")
 
@@ -212,6 +214,114 @@ def test_menu_items_and_their_keys(electron, shoot, tmp_path):
         p.close()
     assert runs == ["done", "done"]  # the import of the new project, then F5
     assert methods == ["time+phash", "time", "time", "time+phash"]
+
+
+def test_keep_compare_undo_and_export_in_the_window(electron, project, shoot, tmp_path):
+    importer.run_import(project)
+    conn = project.conn
+    grouping.run_grouping(conn)
+    groups = grouping.effective_groups(conn)
+    ids = dict(conn.execute("SELECT rel_path, photo_id FROM files WHERE status = 'ok'"))
+    burst = next(g for g in groups if len(g.photo_ids) >= 3).photo_ids
+    rotated = ids["cardA/DSC_0046.jpg"]
+    single = next(ids[rel] for rel, label in shoot.truth.items() if label == "S1")
+    assert [single] in [g.photo_ids for g in groups]
+    folder = project.folder
+    project.close()
+    before = tree_checksums(shoot.root)
+
+    r = drive(electron, tmp_path, "review", folder, burst=burst[0], rotated=rotated, single=single)
+    assert r["exit"] == 0 and r["messages"] == []
+    assert r["group"] == burst
+    assert r["served"] == ["error", "error", "loaded"]
+
+    # k on the sheet
+    assert r["keptOnSheet"]["tiles"] == [burst[0]]
+    assert "1 kept" in r["keptOnSheet"]["view"]["status"]
+
+    # enter: the cursor photo and the next of its group; the right side steps and comes back
+    c = r["compare"]
+    n = len(burst)
+    assert c["opened"]["view"] == "compare"
+    assert (c["opened"]["left"]["pid"], c["opened"]["right"]["pid"]) == (burst[0], burst[1])
+    assert c["opened"]["left"]["loaded"] == c["opened"]["right"]["loaded"] == "yes"
+    assert f"1 / {n}" in c["opened"]["left"]["cap"] and "kept" in c["opened"]["left"]["cap"]
+    assert c["opened"]["left"]["kept"] and not c["opened"]["right"]["kept"]
+    assert c["stepped"]["right"]["pid"] == burst[2] and f"3 / {n}" in c["stepped"]["right"]["cap"]
+    assert c["back"]["right"]["pid"] == burst[1]
+    assert c["opened"]["status"].startswith("Compare:")
+
+    # z: one photo pixel per screen pixel; a drag pans both sides to the same spot, shift+drag one side
+    z = r["zoom"]
+    for side in ("left", "right"):
+        p = z["full"][side]
+        assert abs(p["w"] - p["nw"] / z["full"]["dpr"]) < 0.01 and abs(p["h"] - p["nh"] / z["full"]["dpr"]) < 0.01
+        f = z["fit"][side]
+        assert f["w"] <= f["W"] + 0.01 and f["h"] <= f["H"] + 0.01 and f["w"] < p["w"]
+    assert abs(z["full"]["left"]["u"] - z["full"]["right"]["u"]) < 0.01
+    moved = z["panned"]["left"]["u"] - z["full"]["left"]["u"]
+    assert abs(moved - 120 / z["full"]["left"]["w"]) < 0.01
+    assert abs(z["panned"]["left"]["u"] - z["panned"]["right"]["u"]) < 0.01
+    assert abs(z["alone"]["left"]["u"] - z["panned"]["left"]["u"]) < 0.001
+    assert abs((z["panned"]["right"]["u"] - z["alone"]["right"]["u"]) - 80 / z["full"]["right"]["w"]) < 0.01
+    # a click zooms with the clicked spot staying under the mouse
+    f, k = z["fit"]["right"], z["clicked"]["right"]
+    x = f["W"] / 2 + 50
+    assert abs(k["w"] - k["nw"] / z["fit"]["dpr"]) < 0.01
+    assert abs((x - f["left"]) / f["w"] - (x - k["left"]) / k["w"]) < 0.01
+
+    # 2 keeps the right photo, 1 unkeeps the left, up makes the right photo the favourite, esc goes back
+    k = r["keys"]
+    assert k["keptRight"]["right"]["kept"] and k["keptRight"]["left"]["kept"]
+    assert not k["unkeptLeft"]["left"]["kept"]
+    assert (k["promoted"]["left"]["pid"], k["promoted"]["right"]["pid"]) == (burst[1], burst[2])
+    assert "favourite" in k["promoted"]["left"]["cap"] and "kept" in k["promoted"]["left"]["cap"]
+    assert k["view"] == "sheet" and k["back"]["cursor"] == burst[1]
+    assert r["keptAfterCompare"] == [burst[1]]
+
+    # ctrl+z / ctrl+y: the keep marks, then a split
+    h = r["history"]
+    assert sorted(h["undoKeep"]["tiles"]) == sorted([burst[0], burst[1]])
+    assert h["undoKeep"]["view"]["status"] == "Undone: unkeep"
+    assert h["redoKeep"]["tiles"] == [burst[1]] and h["redoKeep"]["view"]["status"] == "Redone: unkeep"
+    g = h["before"]["groups"]
+    assert [h[k]["groups"] for k in ("split", "undoSplit", "redoSplit", "undoAgain")] == [g + 1, g, g + 1, g]
+    assert h["undoSplit"]["status"] == "Undone: split" and h["undoSplit"]["cursor"] == burst[1]
+    assert h["redoSplit"]["status"] == "Redone: split"
+    assert h["undoAgain"]["status"] == "Undone: split"
+
+    # the rotated photo the right way up; a photo alone in its group opens alone
+    v = r["views"]
+    assert v["rotated"]["left"]["pid"] == rotated
+    assert (v["rotated"]["left"]["nw"], v["rotated"]["left"]["nh"]) == (1200, 800)
+    with Image.open(shoot.root / "cardA/DSC_0046.jpg") as im:
+        assert im.size == (800, 1200)  # stored on its side
+    assert v["single"]["left"]["pid"] == single and v["single"]["right"]["hidden"]
+    assert v["singleBeeps"] == 1
+
+    # ctrl+e: the csv, a message with show in folder, and the file picked in its folder
+    e = r["exported"]
+    assert len(e["choices"]) == 1 and e["choices"][0]["buttons"] == ["Show in folder", "OK"]
+    assert e["choices"][0]["type"] == "info" and e["choices"][0]["text"].startswith("1 kept photo written to keepers-")
+    (shown,) = e["shown"]
+    assert os.path.dirname(shown) == str(folder / "exports")
+    rows = list(csv.DictReader(open(shown, encoding="utf-8-sig", newline="")))
+    assert [(row["photo_id"], row["status"]) for row in rows] == [(burst[1], "ok")]
+
+    p = Project.open(folder)
+    try:
+        conn = p.conn
+        assert [x[0] for x in conn.execute("SELECT photo_id FROM keeps")] == [burst[1]]
+        kinds = [x[0] for x in conn.execute("SELECT kind FROM group_edits ORDER BY edit_id")]
+        assert kinds == ["keep", "keep", "unkeep", "undo", "unkeep", "split", "undo", "split", "undo"]
+        assert conn.execute("SELECT COUNT(*) FROM manual_groups").fetchone()[0] == 0
+        assert [tuple(x) for x in conn.execute("SELECT file, rows, missing FROM exports")] == [
+            (os.path.basename(shown), 1, 0)
+        ]
+    finally:
+        p.close()
+    assert tree_checksums(shoot.root) == before  # the originals were only read
+    assert not any("Uncaught" in line for line in r["console"])
 
 
 def alive(pid: int) -> bool:

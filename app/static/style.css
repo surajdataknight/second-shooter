@@ -7,13 +7,15 @@
   --cursor: #2f7de1;
   --close-call: #f08c00;
   --manual: #7048e8;
+  --kept: #2f9e44;
   font: 12px "Segoe UI", system-ui, sans-serif;
 }
 
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: var(--sheet); user-select: none; }
 
-#sheet { flex: 1; position: relative; overflow-y: auto; overflow-x: hidden; outline: none; }
+#stage { flex: 1; position: relative; min-height: 0; }
+#sheet { position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; outline: none; }
 #canvas { position: relative; contain: strict; width: 100%; }
 #hint { position: absolute; left: 24px; top: 24px; color: var(--text); font-size: 16px; }
 
@@ -35,6 +37,29 @@ body { display: flex; flex-direction: column; background: var(--sheet); user-sel
   content: ""; position: absolute; left: -6px; top: -1px; bottom: -1px; width: 3px; background: var(--close-call);
 }
 .tile.cursor { outline: 3px solid var(--cursor); outline-offset: 0; z-index: 1; }
+.tile.kept::after {
+  content: "\2713"; position: absolute; left: 4px; bottom: 4px; width: 20px; height: 20px; border-radius: 10px;
+  background: var(--kept); color: white; font-size: 13px; line-height: 20px; text-align: center;
+}
+
+#compare { position: absolute; inset: 0; display: flex; gap: 4px; background: #111; z-index: 2; }
+#compare[hidden], .pane[hidden] { display: none; }
+.pane { position: relative; flex: 1; overflow: hidden; background: #1b1c1e; cursor: zoom-in; }
+.pane.full { cursor: grab; }
+.pane.dragging { cursor: grabbing; }
+.pane img { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; }
+.pane .cap {
+  position: absolute; left: 0; top: 0; right: 0; z-index: 1; padding: 4px 8px; white-space: pre;
+  overflow: hidden; text-overflow: ellipsis; color: var(--text); background: rgba(0, 0, 0, 0.6);
+}
+.pane.kept::before {
+  content: ""; position: absolute; inset: 0; z-index: 2; border: 3px solid var(--kept); pointer-events: none;
+}
+.pane.kept .cap { color: #8ce99a; }
+.pane[data-loaded="failed"]::after {
+  content: "This photo's file was not found."; position: absolute; inset: 0; display: flex;
+  align-items: center; justify-content: center; color: var(--text);
+}
 
 footer { background: #f0f0f0; color: #000; padding: 3px 8px; border-top: 1px solid #d9d9d9; }
 #status, #detail { min-height: 16px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }

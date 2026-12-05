@@ -29,6 +29,7 @@ export interface Sheet {
   close_calls: Record<string, string>;
   groups: SheetGroup[];
   method: Method;
+  keeps: string[];
 }
 
 export interface ProjectInfo {
@@ -59,6 +60,20 @@ export interface CameraRow {
   joined_to: number | null;
 }
 
+// an undo or redo: what it changed; the whole sheet when the groups changed
+export interface Edited {
+  what: 'split' | 'merge' | 'keep' | 'unkeep';
+  photo_ids: string[];
+  kept: Record<string, boolean>;
+  sheet: Sheet | null;
+}
+
+export interface Exported {
+  file: string;
+  rows: number;
+  missing: string[];
+}
+
 // request name -> [arguments, result]
 export interface Commands {
   open: [{ folder: string }, Opened];
@@ -72,12 +87,17 @@ export interface Commands {
   regroup: [{ method?: Method }, Sheet | null];
   cameras: [Record<string, never>, CameraRow[]];
   apply_cameras: [{ joins: Record<string, number | null>; clocks: Record<string, string> }, Sheet];
+  keep: [{ photo_id: string; kept: boolean }, { kept: Record<string, boolean> }];
+  undo: [Record<string, never>, Edited];
+  redo: [Record<string, never>, Edited];
+  export: [Record<string, never>, Exported];
 }
 
 export type Command = keyof Commands;
 
 export const COMMANDS: readonly Command[] = [
   'open', 'create', 'sheet', 'rescan', 'stop', 'failed', 'split', 'merge', 'regroup', 'cameras', 'apply_cameras',
+  'keep', 'undo', 'redo', 'export',
 ];
 
 // how the window shows a refusal: project, error, bug and engine as an error box, info as a message box,
@@ -100,7 +120,8 @@ export type EngineEvent =
   | { event: 'engine_error'; message: string };
 
 export type MenuAction =
-  | 'new' | 'open'
+  | 'new' | 'open' | 'export'
+  | 'undo' | 'redo' | 'keep' | 'compare'
   | 'rescan' | 'stop' | 'failed'
   | 'split' | 'merge' | 'next' | 'method:time' | 'method:time+phash' | 'regroup'
   | 'cameras';
@@ -113,6 +134,10 @@ export interface ShooterApi {
   onMenu(fn: (a: MenuAction) => void): void;
   pickFolder(title: string, near?: string): Promise<string | null>;
   message(type: MessageType, text: string): Promise<void>;
+  // a message with buttons; the index of the one pressed
+  choose(type: MessageType, text: string, buttons: string[]): Promise<number>;
+  // opens the file's folder with the file picked; only for a file in the open project's exports folder
+  showFile(file: string): Promise<void>;
   beep(): void;
   initialProject(): Promise<string | null>;
 }

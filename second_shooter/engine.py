@@ -20,7 +20,7 @@ import traceback
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import grouping, importer
+from . import export, grouping, importer, review
 from .grouping import METHODS, Settings
 from .importer import ImportJob
 from .project import Project, ProjectError
@@ -29,6 +29,9 @@ BUSY_EDIT = "Wait for the import to finish before changing groups."
 BUSY_REGROUP = "Wait for the import to finish before regrouping."
 BUSY_CAMERAS = "Wait for the import to finish, then press Apply again."
 BAD_SECONDS = "Enter a number of seconds, e.g. -90 or 12.5"
+NOTHING_KEPT = "Nothing is kept yet. Press K on a photo to keep it, then export again."
+NOTHING_TO_UNDO = "nothing to undo"
+NOTHING_TO_REDO = "nothing to redo"
 STOP_WAIT_S = 10
 FLUSH_EVERY_S = 0.1
 
@@ -220,7 +223,10 @@ class Engine:
         manual = {r[0] for r in conn.execute("SELECT photo_id FROM manual_groups")}
         close_calls = {b: why for a, b, why in grouping.uncertain_neighbours(conn, gid) if b not in manual}
         groups = [{"photo_ids": g.photo_ids, "manual": g.manual} for g in grouping.effective_groups(conn, gid)]
-        return {"photos": photos, "members": members, "close_calls": close_calls, "groups": groups, "method": self.method}
+        return {
+            "photos": photos, "members": members, "close_calls": close_calls, "groups": groups, "method": self.method,
+            "keeps": sorted(review.kept(conn)),
+        }
 
     # import
 
@@ -337,6 +343,58 @@ class Engine:
         self._editable(BUSY_REGROUP)
         grouping.run_grouping(self.project.conn, self.method, self._settings())
         return self._sheet()
+
+    # keep marks and the undo history
+
+    def cmd_keep(self, photo_id: str, kept: bool) -> dict:
+        """allowed during an import: a keep mark does not depend on the groups."""
+        try:
+            review.set_kept(self._conn(), photo_id, kept)
+        except KeyError as e:
+            raise Refused("bell", str(e)) from None
+        return {"kept": {photo_id: kept}}
+
+    def _history(self, step: str) -> dict:
+        conn = self._conn()
+        found = review.next_undo(conn) if step == "undo" else review.next_redo(conn)
+        if found is None:
+            raise Refused("bell", NOTHING_TO_UNDO if step == "undo" else NOTHING_TO_REDO)
+        kind = (found if step == "undo" else found[1])["kind"]
+        if kind in review.GROUP_KINDS and self.importing:
+            raise Refused("busy", BUSY_EDIT)
+        change = review.undo(conn) if step == "undo" else review.redo(conn)
+        return {
+            "what": change.kind, "photo_ids": change.photo_ids, "kept": change.kept,
+            "sheet": self._sheet() if change.groups else None,
+        }
+
+    def cmd_undo(self) -> dict:
+        return self._history("undo")
+
+    def cmd_redo(self) -> dict:
+        return self._history("redo")
+
+    def cmd_export(self) -> dict:
+        self._conn()
+        try:
+            done = export.export_keepers(self.project)
+        except export.NothingKept:
+            raise Refused("info", NOTHING_KEPT) from None
+        except OSError as e:
+            raise Refused("error", f"The keepers file could not be written: {e}") from None
+        return {"file": str(done.file), "rows": done.rows, "missing": done.missing}
+
+    def cmd_original(self, photo_id: str) -> dict:
+        """the file the window shows a photo from in the compare view: one of its files found on disk. asked by the
+        window's main process only, never by the page."""
+        conn = self._conn()
+        for (rel,) in conn.execute(
+            "SELECT rel_path FROM files WHERE photo_id = ? AND status = 'ok' ORDER BY rel_path", (photo_id,)
+        ):
+            file = self.project.source / rel
+            if file.is_file():
+                return {"file": str(file)}
+        raise Refused("none", f"no file found for photo {photo_id}")
 
     # cameras
 

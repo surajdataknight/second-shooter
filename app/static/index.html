@@ -8,7 +8,13 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main id="sheet"><div id="canvas"></div><div id="hint" hidden></div></main>
+<div id="stage">
+  <main id="sheet"><div id="canvas"></div><div id="hint" hidden></div></main>
+  <section id="compare" hidden>
+    <div class="pane" id="pane-left"><div class="cap"></div></div>
+    <div class="pane" id="pane-right"><div class="cap"></div></div>
+  </section>
+</div>
 <footer>
   <div id="status"></div>
   <div id="detail"></div>

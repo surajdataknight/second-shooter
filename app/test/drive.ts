@@ -20,6 +20,9 @@ interface Args {
   target?: string; // sheet: the photo to split at
   join?: [string, string]; // cameras: camera name -> the camera it is the same as
   rows?: number; // scroll_speed: how many screens to scroll
+  burst?: string; // review: the first photo of a group of three or more
+  rotated?: string; // review: a photo stored on its side (exif orientation 6)
+  single?: string; // review: a photo alone in its group
 }
 
 interface Snapshot {
@@ -40,6 +43,8 @@ app.setPath('userData', args.userData);
 registerScheme();
 
 const messages: { type: string; text: string }[] = [];
+const choices: { type: string; text: string; buttons: string[] }[] = [];
+const shown: string[] = [];
 const asked: string[] = [];
 let beeps = 0;
 const consoleLines: string[] = [];
@@ -51,6 +56,13 @@ const dialogs: Dialogs = {
   },
   async message(_win, type, text) {
     messages.push({ type, text });
+  },
+  async choose(_win, type, text, buttons) {
+    choices.push({ type, text, buttons });
+    return 0; // the first button: show in folder
+  },
+  showFile(file) {
+    shown.push(file);
   },
   beep() {
     beeps += 1;
@@ -158,6 +170,91 @@ async function shot(name: string): Promise<void> {
 
 const groupsIn = (status: string): number => Number(/(\d+) groups/.exec(status)?.[1] ?? NaN);
 
+// the cursor onto a photo, by the arrow keys
+async function goTo(pid: string): Promise<void> {
+  await key('Home');
+  for (let i = 0; i < 500 && (await snap()).cursor !== pid; i++) await key('Right');
+  if ((await snap()).cursor !== pid) throw new Error(`cannot reach ${pid}`);
+}
+
+interface PaneView {
+  pid: string | null;
+  loaded: string | null;
+  hidden: boolean;
+  cap: string;
+  kept: boolean;
+  nw: number;
+  nh: number;
+  w: number;
+  h: number;
+  left: number;
+  top: number;
+  W: number;
+  H: number;
+  x: number; // the pane's place in the window
+  y: number;
+  u: number; // the photo spot (0-1) at the pane's middle
+  v: number;
+}
+
+interface CompareView {
+  view: string;
+  dpr: number;
+  status: string;
+  left: PaneView;
+  right: PaneView;
+}
+
+async function compareView(): Promise<CompareView> {
+  return js<CompareView>(`(() => {
+    const side = (id) => {
+      const p = document.getElementById(id);
+      const img = p.querySelector('img');
+      const b = p.getBoundingClientRect();
+      const m = img ? new DOMMatrixReadOnly(getComputedStyle(img).transform) : null;
+      const w = img ? parseFloat(img.style.width) : 0, h = img ? parseFloat(img.style.height) : 0;
+      const left = m ? m.m41 : 0, top = m ? m.m42 : 0;
+      return {
+        pid: p.dataset.pid ?? null, loaded: p.dataset.loaded ?? null, hidden: p.hidden,
+        cap: p.querySelector('.cap').textContent, kept: p.classList.contains('kept'),
+        nw: img ? img.naturalWidth : 0, nh: img ? img.naturalHeight : 0, w, h, left, top,
+        W: p.clientWidth, H: p.clientHeight, x: b.left, y: b.top,
+        u: w ? (p.clientWidth / 2 - left) / w : 0, v: h ? (p.clientHeight / 2 - top) / h : 0,
+      };
+    };
+    return { view: document.body.dataset.view, dpr: devicePixelRatio, status: document.getElementById('status').textContent,
+      left: side('pane-left'), right: side('pane-right') };
+  })()`);
+}
+
+// waits until both panes show their photos, read
+async function shown2(): Promise<CompareView> {
+  await until(`(() => {
+    const ok = (id) => { const p = document.getElementById(id); return p.hidden || p.dataset.loaded === 'yes' || p.dataset.loaded === 'failed'; };
+    return ok('pane-left') && ok('pane-right');
+  })()`, 10_000);
+  return compareView();
+}
+
+async function mouse(type: 'mouseDown' | 'mouseUp' | 'mouseMove', x: number, y: number, shift = false): Promise<void> {
+  win.webContents.sendInputEvent({
+    type, x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1, modifiers: shift ? ['shift'] : [],
+  });
+  await sleep(30);
+}
+
+async function dragBy(pane: PaneView, dx: number, dy: number, shift = false): Promise<void> {
+  const x = pane.x + pane.W / 2;
+  const y = pane.y + pane.H / 2;
+  await mouse('mouseMove', x, y);
+  await mouse('mouseDown', x, y, shift);
+  for (let k = 1; k <= 5; k++) await mouse('mouseMove', x + (dx * k) / 5, y + (dy * k) / 5, shift);
+  await mouse('mouseUp', x + dx, y + dy, shift);
+}
+
+const keptTiles = (): Promise<string[]> =>
+  js<string[]>(`[...document.querySelectorAll('.tile.kept')].map((t) => t.dataset.pid)`);
+
 const scenarios: Record<string, () => Promise<void>> = {
   // import, keys, mouse, split and merge, failed files, reopen
   async sheet() {
@@ -218,6 +315,103 @@ const scenarios: Record<string, () => Promise<void>> = {
     out.reopened = await snap();
     out.asked = asked;
     await shot('sheet');
+  },
+
+  // keep marks, the compare view, undo and redo, the export
+  async review() {
+    await idle();
+    const s = await scan();
+    out.scan = s;
+    const burst = args.burst!;
+    const group = s.order.filter((p) => s.groupOf[p] === s.groupOf[burst]);
+    out.group = group;
+    // photos are served by id only
+    out.served = await js(`Promise.all(['photo/0123456789ab', 'photo/..%2Fproject.sqlite', 'photo/${burst}'].map((u) =>
+      new Promise((r) => { const i = new Image(); i.onload = () => r('loaded'); i.onerror = () => r('error'); i.src = u; })))`);
+
+    await goTo(burst);
+    await key('k');
+    await shot('kept');
+    out.keptOnSheet = { tiles: await keptTiles(), view: await snap() };
+
+    // compare: the cursor photo on the left, the next of its group on the right
+    await key('Enter');
+    const opened = await shown2();
+    await shot('compare');
+    await key('Right');
+    const stepped = await shown2();
+    await key('Left');
+    const back = await shown2();
+    out.compare = { opened, stepped, back };
+
+    // 100% at the middle of the left pane: one photo pixel per screen pixel
+    await mouse('mouseMove', opened.left.x + opened.left.W / 2, opened.left.y + opened.left.H / 2);
+    await key('z');
+    const full = await compareView();
+    await shot('compare-full');
+    await dragBy(full.left, -120, -60);
+    const panned = await compareView();
+    await dragBy(panned.right, 80, 40, true);
+    const alone = await compareView();
+    await key('z');
+    const fit = await compareView();
+    // a click on a spot zooms there
+    await mouse('mouseMove', fit.right.x + fit.right.W / 2 + 50, fit.right.y + fit.right.H / 2);
+    await mouse('mouseDown', fit.right.x + fit.right.W / 2 + 50, fit.right.y + fit.right.H / 2);
+    await mouse('mouseUp', fit.right.x + fit.right.W / 2 + 50, fit.right.y + fit.right.H / 2);
+    const clicked = await compareView();
+    await key('z');
+    out.zoom = { full, panned, alone, fit, clicked };
+
+    // 2 keeps the right photo, 1 unkeeps the left; up makes the right one the favourite; esc goes back
+    await key('2');
+    const keptRight = await compareView();
+    await key('1');
+    const unkeptLeft = await compareView();
+    await key('Up');
+    const promoted = await shown2();
+    await key('Escape');
+    out.keys = { keptRight, unkeptLeft, promoted, back: await snap(), view: (await compareView()).view };
+    out.keptAfterCompare = await keptTiles();
+
+    // undo and redo: the keep marks, then a split
+    await key('Z', ['control']);
+    const undoKeep = { tiles: await keptTiles(), view: await snap() };
+    await key('Y', ['control']);
+    const redoKeep = { tiles: await keptTiles(), view: await snap() };
+    await goTo(group[1]);
+    const counted = async (): Promise<Snapshot & { groups: number }> => ({ ...(await snap()), groups: (await scan()).headers.length });
+    const before = await counted();
+    await key('s');
+    const split = await counted();
+    await key('Z', ['control']);
+    const undoSplit = await counted();
+    await key('Y', ['control']);
+    const redoSplit = await counted();
+    await key('Z', ['control']);
+    const undoAgain = await counted();
+    out.history = { undoKeep, redoKeep, before, split, undoSplit, redoSplit, undoAgain };
+
+    // the rotated photo comes out the right way up; a photo alone in its group opens alone
+    await goTo(args.rotated!);
+    await key('Enter');
+    const rotated = await shown2();
+    await key('Escape');
+    await goTo(args.single!);
+    await key('Enter');
+    const single = await shown2();
+    const beepsBefore = beeps;
+    await key('Right');
+    const singleBeeps = beeps - beepsBefore;
+    await key('Escape');
+    out.views = { rotated, single, singleBeeps };
+
+    // export: a message with show in folder, which is chosen
+    await key('E', ['control']);
+    const end = Date.now() + 10_000;
+    while (shown.length === 0 && Date.now() < end) await sleep(20);
+    out.exported = { choices, shown, view: await snap() };
+    await shot('review');
   },
 
   // the first photo of an import shows while the engine holds back the rest

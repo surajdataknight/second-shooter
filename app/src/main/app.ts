@@ -1,5 +1,5 @@
-// the main process: one window, its menu, the app:// protocol that serves the page and the thumbnails,
-// and the engine as a child process
+// the main process: one window, its menu, the app:// protocol that serves the page, the thumbnails and the
+// photos of the compare view, and the engine as a child process
 
 import {
   app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell,
@@ -18,6 +18,7 @@ const WEB = path.join(APP_ROOT, 'build', 'web');
 const PRELOAD = path.join(__dirname, '..', 'preload', 'preload.js');
 const PAGE = 'app://ui/index.html';
 const THUMB = /^\/thumbs\/([0-9a-f]{64})\.jpg$/;
+const PHOTO = /^\/photo\/([0-9a-f]{12,64})$/;
 // said outright, so the page's scripts are read as utf-8
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -30,6 +31,8 @@ const ENGINE_CLOSE_MS = 15_000;
 export interface Dialogs {
   pickFolder(win: BrowserWindow, title: string, near?: string): Promise<string | null>;
   message(win: BrowserWindow, type: MessageType, text: string): Promise<void>;
+  choose(win: BrowserWindow, type: MessageType, text: string, buttons: string[]): Promise<number>;
+  showFile(file: string): void;
   beep(): void;
 }
 
@@ -42,6 +45,15 @@ export const nativeDialogs: Dialogs = {
   },
   async message(win, type, text) {
     await dialog.showMessageBox(win, { type, title: 'Second Shooter', message: text, buttons: ['OK'], noLink: true });
+  },
+  async choose(win, type, text, buttons) {
+    const r = await dialog.showMessageBox(win, {
+      type, title: 'Second Shooter', message: text, buttons, noLink: true, defaultId: 0, cancelId: buttons.length - 1,
+    });
+    return r.response;
+  },
+  showFile(file) {
+    shell.showItemInFolder(file);
   },
   beep() {
     shell.beep();
@@ -78,8 +90,19 @@ function inside(root: string, rel: string): string | null {
   return file.startsWith(root + path.sep) ? file : null;
 }
 
-// the page, its scripts, and the open project's thumbnails; nothing else
-async function serve(req: Request, thumbs: () => string | null): Promise<Response> {
+function within(root: string, file: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(file));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+interface Served {
+  thumbs(): string | null;
+  // the file of a photo of the open project, as the engine finds it on disk; read only
+  original(photoId: string): Promise<string | null>;
+}
+
+// the page, its scripts, the open project's thumbnails and its photos by id; nothing else
+async function serve(req: Request, served: Served): Promise<Response> {
   const url = new URL(req.url);
   if (url.host !== 'ui') return notFound();
   let name: string;
@@ -89,16 +112,21 @@ async function serve(req: Request, thumbs: () => string | null): Promise<Respons
     return notFound();
   }
   let file: string | null = null;
+  let type: string | undefined;
   const thumb = THUMB.exec(name);
+  const photo = PHOTO.exec(name);
   if (thumb !== null) {
-    const folder = thumbs();
+    const folder = served.thumbs();
     file = folder === null ? null : path.join(folder, `${thumb[1]}.jpg`);
+  } else if (photo !== null) {
+    file = await served.original(photo[1]);
+    type = 'image/jpeg';
   } else if (name === '/index.html' || name === '/style.css') {
     file = path.join(STATIC, name.slice(1));
   } else if (name.startsWith('/js/')) {
     file = inside(WEB, name.slice('/js/'.length));
   }
-  const type = file === null ? undefined : TYPES[path.extname(file)];
+  if (file !== null && type === undefined) type = TYPES[path.extname(file)];
   if (file === null || type === undefined) return notFound();
   try {
     const r = await net.fetch(pathToFileURL(file).toString());
@@ -138,7 +166,19 @@ function buildMenu(send: (a: MenuAction) => void, quit: () => void): Menu {
         item('New...', 'new', 'CmdOrCtrl+N'),
         item('Open...', 'open', 'CmdOrCtrl+O'),
         { type: 'separator' },
+        item('Export keepers', 'export', 'CmdOrCtrl+E'),
+        { type: 'separator' },
         { label: 'Quit', id: 'quit', click: quit },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        item('Undo', 'undo', 'CmdOrCtrl+Z'),
+        item('Redo', 'redo', 'CmdOrCtrl+Y'),
+        { type: 'separator' },
+        item('Keep / unkeep', 'keep', 'K'),
+        item('Compare', 'compare', 'Enter'),
       ],
     },
     {
@@ -168,15 +208,24 @@ export async function start(opts: StartOptions): Promise<Running> {
   await app.whenReady();
   const dialogs = opts.dialogs ?? nativeDialogs;
   let thumbs: string | null = null;
+  let source: string | null = null;
+  let exportsFolder: string | null = null;
   let initial = opts.project ?? null;
   let engineClosed = false;
   let closing = false;
 
   lockDown();
-  protocol.handle('app', (req) => serve(req, () => thumbs));
-
   const engine = new Engine(opts.engine);
   engine.start();
+
+  protocol.handle('app', (req) => serve(req, {
+    thumbs: () => thumbs,
+    original: async (photoId) => {
+      if (source === null) return null;
+      const r = await engine.request<{ file: string }>('original', { photo_id: photoId });
+      return r.ok && within(source, r.result.file) ? r.result.file : null;
+    },
+  }));
 
   const win = new BrowserWindow({
     width: 1280, height: 820, minWidth: 480, minHeight: 320,
@@ -202,7 +251,11 @@ export async function start(opts: StartOptions): Promise<Running> {
   const observe = (value: unknown): void => {
     if (value === null || typeof value !== 'object') return;
     const v = value as { project?: ProjectInfo; sheet?: { method?: Method }; method?: Method };
-    if (v.project !== undefined) thumbs = v.project.thumbs;
+    if (v.project !== undefined) {
+      thumbs = v.project.thumbs;
+      source = v.project.source;
+      exportsFolder = path.join(v.project.folder, 'exports');
+    }
     const method = v.sheet?.method ?? v.method;
     if (method !== undefined) setMethod(method);
   };
@@ -216,7 +269,7 @@ export async function start(opts: StartOptions): Promise<Running> {
     }
     const reply = await engine.request(cmd as string, args ?? {});
     if (reply.ok) observe(reply.result);
-    else if (reply.error.has_project === false) thumbs = null;
+    else if (reply.error.has_project === false) thumbs = source = exportsFolder = null;
     return reply;
   });
   ipcMain.handle('pick-folder', (e, title: unknown, near: unknown) =>
@@ -225,6 +278,15 @@ export async function start(opts: StartOptions): Promise<Running> {
     if (!fromPage(e)) return undefined;
     const kind: MessageType = type === 'warning' || type === 'info' ? type : 'error';
     return dialogs.message(win, kind, String(text));
+  });
+  ipcMain.handle('choose', async (e, type: unknown, text: unknown, buttons: unknown) => {
+    if (!fromPage(e) || !Array.isArray(buttons) || buttons.length === 0) return -1;
+    const kind: MessageType = type === 'warning' || type === 'info' ? type : 'error';
+    return dialogs.choose(win, kind, String(text), buttons.map(String));
+  });
+  ipcMain.handle('show-file', (e, file: unknown) => {
+    if (!fromPage(e) || typeof file !== 'string' || exportsFolder === null) return;
+    if (path.dirname(path.resolve(file)) === path.resolve(exportsFolder)) dialogs.showFile(path.resolve(file));
   });
   ipcMain.on('beep', (e) => {
     if (fromPage(e)) dialogs.beep();

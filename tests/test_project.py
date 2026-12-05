@@ -77,23 +77,38 @@ def test_open_needs_a_project(tmp_path):
         Project.open(tmp_path)
 
 
-def make_v1_project(folder, source):
-    """a project as the first version of the tables left it."""
-    v1 = SCHEMA.replace(",\n    joined_to      INTEGER REFERENCES cameras (camera_id)", "")
-    v1 = v1.replace("    lanes         TEXT,\n", "")
-    assert "joined_to      INTEGER" not in v1 and "lanes         TEXT" not in v1
-    v1 += "CREATE TABLE camera_folders (folder TEXT PRIMARY KEY, camera_id INTEGER NOT NULL REFERENCES cameras);\n"
+def v2_schema() -> str:
+    """the tables before keep marks: edits were split and merge only, no keeps or exports."""
+    v2 = SCHEMA.replace("'split', 'merge', 'keep', 'unkeep', 'undo'", "'split', 'merge'")
+    v2 = v2[: v2.index("-- pictures the user keeps")]
+    assert "keeps" not in v2 and "exports" not in v2 and "'undo'" not in v2
+    return v2
+
+
+def make_old_project(folder, source, version: int):
+    """a project as an older version of the tables left it."""
+    tables = v2_schema()
+    if version == 1:
+        tables = tables.replace(",\n    joined_to      INTEGER REFERENCES cameras (camera_id)", "")
+        tables = tables.replace("    lanes         TEXT,\n", "")
+        assert "joined_to      INTEGER" not in tables and "lanes         TEXT" not in tables
+        tables += "CREATE TABLE camera_folders (folder TEXT PRIMARY KEY, camera_id INTEGER NOT NULL REFERENCES cameras);\n"
     (folder / "cache" / "thumbs").mkdir(parents=True)
     (folder / "exports").mkdir()
     conn = sqlite3.connect(folder / DB_NAME)
     with conn:
-        conn.executescript(v1)
+        conn.executescript(tables)
         conn.executemany(
             "INSERT INTO meta (key, value) VALUES (?, ?)",
-            [("schema_version", "1"), ("source_root", str(source)), ("created_at", "x"), ("app_version", "0.1.0")],
+            [("schema_version", str(version)), ("source_root", str(source)), ("created_at", "x"),
+             ("app_version", "0.1.0")],
         )
         conn.execute("INSERT INTO cameras (key, label, clock_offset_s) VALUES ('k', 'Body', 90)")
     conn.close()
+
+
+def make_v1_project(folder, source):
+    make_old_project(folder, source, 1)
 
 
 def columns(conn, table):
@@ -106,7 +121,7 @@ def test_older_project_is_brought_up_to_date(shoot, tmp_path):
     project = Project.open(folder)
     try:
         conn = project.conn
-        assert project.meta("schema_version") == "2"
+        assert project.meta("schema_version") == "3"
         assert "joined_to" in columns(conn, "cameras") and "lanes" in columns(conn, "grouping_runs")
         assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'camera_folders'").fetchone() is None
         assert [tuple(r) for r in conn.execute("SELECT label, clock_offset_s, joined_to FROM cameras")] == [
@@ -135,10 +150,42 @@ def test_failed_update_leaves_the_project_as_it_was(shoot, tmp_path):
     conn.close()
 
 
+def test_v2_project_keeps_its_edits_and_gains_keeps(shoot, tmp_path):
+    folder = tmp_path / "project"
+    make_old_project(folder, shoot.root, 2)
+    conn = sqlite3.connect(folder / DB_NAME)
+    with conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executemany(
+            "INSERT INTO group_edits VALUES (?, 'x', ?, ?, ?, NULL)",
+            [(1, "split", '{"a": null}', '{"a": 1}'), (2, "merge", '{"a": 1}', '{"a": 2}'),
+             (3, "split", '{"b": null}', '{"b": 3}')],
+        )
+        conn.execute("UPDATE group_edits SET undone_by = 3 WHERE edit_id = 2")
+    conn.close()
+    project = Project.open(folder)
+    try:
+        conn = project.conn
+        assert project.meta("schema_version") == "3"
+        rows = [tuple(r) for r in conn.execute("SELECT edit_id, kind, after, undone_by FROM group_edits ORDER BY edit_id")]
+        assert rows == [(1, "split", '{"a": 1}', None), (2, "merge", '{"a": 2}', 3), (3, "split", '{"b": 3}', None)]
+        assert columns(conn, "keeps") == ["photo_id", "at"]
+        assert columns(conn, "exports") == ["export_id", "at", "file", "rows", "missing", "sha256"]
+        with conn:
+            conn.execute("INSERT INTO group_edits (at, kind, before, after) VALUES ('x', 'undo', '{}', '{}')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO group_edits (at, kind, before, after) VALUES ('x', 'rename', '{}', '{}')")
+        with pytest.raises(sqlite3.IntegrityError):  # undone_by still names a row of the history
+            conn.execute("UPDATE group_edits SET undone_by = 99 WHERE edit_id = 1")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        project.close()
+
+
 def test_newer_project_is_refused(project):
     with project.conn:
-        project.conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+        project.conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
     folder = project.folder
     project.close()
-    with pytest.raises(ProjectError, match="schema 3 is not supported"):
+    with pytest.raises(ProjectError, match="schema 4 is not supported"):
         Project.open(folder)

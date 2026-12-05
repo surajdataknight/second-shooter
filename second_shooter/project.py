@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_NAME = "project.sqlite"
 LOCK_NAME = "project.lock"
 
@@ -109,13 +109,32 @@ CREATE TABLE manual_groups (
     mgroup   INTEGER NOT NULL
 );
 
+-- the one undo history: split, merge, keep and unkeep, each with the state it changed before and after.
+-- an undo is a row of its own, named by the undone row's undone_by; a redo is a new row of the undone kind, named by
+-- the undo row's undone_by (see review.py)
 CREATE TABLE group_edits (
     edit_id   INTEGER PRIMARY KEY,
     at        TEXT NOT NULL,
-    kind      TEXT NOT NULL CHECK (kind IN ('split', 'merge')),
+    kind      TEXT NOT NULL CHECK (kind IN ('split', 'merge', 'keep', 'unkeep', 'undo')),
     before    TEXT NOT NULL,
     after     TEXT NOT NULL,
     undone_by INTEGER REFERENCES group_edits (edit_id)
+);
+
+-- pictures the user keeps, by content: a renamed or missing file keeps its mark
+CREATE TABLE keeps (
+    photo_id TEXT PRIMARY KEY REFERENCES photos (photo_id),
+    at       TEXT NOT NULL
+);
+
+-- one row per csv of the keepers written to exports/
+CREATE TABLE exports (
+    export_id INTEGER PRIMARY KEY,
+    at        TEXT NOT NULL,
+    file      TEXT NOT NULL,
+    rows      INTEGER NOT NULL,
+    missing   INTEGER NOT NULL,
+    sha256    TEXT NOT NULL
 );
 """
 
@@ -127,6 +146,18 @@ UPGRADES = {
         "ALTER TABLE cameras ADD COLUMN joined_to INTEGER REFERENCES cameras (camera_id)",
         "ALTER TABLE grouping_runs ADD COLUMN lanes TEXT",
         "DROP TABLE camera_folders",
+    ],
+    2: [
+        # keep marks and their undo join the edit history: its kinds widen, which sqlite does by copying the table
+        "CREATE TABLE group_edits_v3 (edit_id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL "
+        "CHECK (kind IN ('split', 'merge', 'keep', 'unkeep', 'undo')), before TEXT NOT NULL, after TEXT NOT NULL, "
+        "undone_by INTEGER REFERENCES group_edits_v3 (edit_id))",
+        "INSERT INTO group_edits_v3 SELECT edit_id, at, kind, before, after, undone_by FROM group_edits",
+        "DROP TABLE group_edits",
+        "ALTER TABLE group_edits_v3 RENAME TO group_edits",
+        "CREATE TABLE keeps (photo_id TEXT PRIMARY KEY REFERENCES photos (photo_id), at TEXT NOT NULL)",
+        "CREATE TABLE exports (export_id INTEGER PRIMARY KEY, at TEXT NOT NULL, file TEXT NOT NULL, "
+        "rows INTEGER NOT NULL, missing INTEGER NOT NULL, sha256 TEXT NOT NULL)",
     ],
 }
 

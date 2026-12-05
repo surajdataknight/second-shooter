@@ -1,6 +1,7 @@
-// the page: wires the contact sheet to the keys, the menu and the engine's events
+// the page: wires the contact sheet and the compare view to the keys, the menu and the engine's events
 
 import type { MenuAction, ShooterApi } from '../shared/protocol.js';
+import { Compare } from './compare.js';
 import { closeDialogs, dialogOpen, showCameras, showFailed } from './dialogs.js';
 import { ContactSheet } from './sheet.js';
 
@@ -13,9 +14,13 @@ declare global {
 const api = window.shooter;
 const el = (id: string): HTMLElement => document.getElementById(id)!;
 const sheet = new ContactSheet(api, el('sheet'), el('canvas'), el('hint'), el('status'), el('detail'));
+const compare = new Compare(el('compare'), sheet, () => api.beep());
+sheet.changed = () => compare.refresh();
+document.body.dataset.view = 'sheet';
 
 async function openProject(folder: string, source?: string): Promise<void> {
   closeDialogs();
+  compare.close(false);
   const r = source === undefined
     ? await sheet.call('open', { folder })
     : await sheet.call('create', { folder, source });
@@ -49,10 +54,20 @@ async function stopImport(): Promise<void> {
   if (sheet.project !== null) await sheet.settle(await sheet.call('stop', {}), () => undefined);
 }
 
+function keep(): void {
+  if (compare.isOpen) void compare.keep(0);
+  else void sheet.toggleKeep();
+}
+
 function onMenu(a: MenuAction): void {
   switch (a) {
     case 'new': void newProject(); break;
     case 'open': void askOpenProject(); break;
+    case 'export': void sheet.exportKeepers(); break;
+    case 'undo': void sheet.undo(); break;
+    case 'redo': void sheet.undo(true); break;
+    case 'keep': keep(); break;
+    case 'compare': if (!compare.isOpen) compare.open(sheet.cursor); break;
     case 'rescan': void rescan(); break;
     case 'stop': void stopImport(); break;
     case 'failed': void showFailed(sheet); break;
@@ -66,30 +81,40 @@ function onMenu(a: MenuAction): void {
   }
 }
 
+// keys that work in both views
+const everywhere: Record<string, () => void> = {
+  'Ctrl+n': () => void newProject(),
+  'Ctrl+o': () => void askOpenProject(),
+  'Ctrl+e': () => void sheet.exportKeepers(),
+  'Ctrl+z': () => void sheet.undo(),
+  'Ctrl+y': () => void sheet.undo(true),
+  F5: () => void rescan(),
+};
+
+const onSheet: Record<string, () => void> = {
+  ArrowLeft: () => sheet.move(-1),
+  ArrowRight: () => sheet.move(1),
+  ArrowUp: () => sheet.moveRow(-1),
+  ArrowDown: () => sheet.moveRow(1),
+  PageUp: () => sheet.moveGroup(-1),
+  PageDown: () => sheet.moveGroup(1),
+  Home: () => sheet.moveTo(0),
+  End: () => sheet.moveTo(-1),
+  Enter: () => compare.open(sheet.cursor),
+  k: () => void sheet.toggleKeep(),
+  s: () => void sheet.split(),
+  m: () => void sheet.merge(),
+  n: () => sheet.nextCloseCall(),
+};
+
 // every key of the window, the menu's too: the menu only shows them
 window.addEventListener('keydown', (e) => {
   if (dialogOpen() || e.altKey || e.metaKey) return;
-  const keys: Record<string, () => void> = {
-    'Ctrl+n': () => void newProject(),
-    'Ctrl+o': () => void askOpenProject(),
-    F5: () => void rescan(),
-    ArrowLeft: () => sheet.move(-1),
-    ArrowRight: () => sheet.move(1),
-    ArrowUp: () => sheet.moveRow(-1),
-    ArrowDown: () => sheet.moveRow(1),
-    PageUp: () => sheet.moveGroup(-1),
-    PageDown: () => sheet.moveGroup(1),
-    Home: () => sheet.moveTo(0),
-    End: () => sheet.moveTo(-1),
-    s: () => void sheet.split(),
-    m: () => void sheet.merge(),
-    n: () => sheet.nextCloseCall(),
-  };
   const name = (e.ctrlKey ? 'Ctrl+' : '') + (e.key.length === 1 ? e.key.toLowerCase() : e.key);
-  const fn = keys[name];
-  if (fn === undefined) return;
+  const fn = everywhere[name] ?? (compare.isOpen ? undefined : onSheet[name]);
+  if (fn !== undefined) fn();
+  else if (!(compare.isOpen && !e.ctrlKey && compare.key(name))) return;
   e.preventDefault();
-  fn();
 });
 
 api.onEvent((ev) => sheet.onEvent(ev));
