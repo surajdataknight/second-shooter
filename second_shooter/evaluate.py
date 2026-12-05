@@ -1,6 +1,7 @@
-"""compare time-only grouping with time plus perceptual hash on the generated, labeled shoot.
+"""compare time-only grouping with time plus a look check (perceptual hash; the dinov2 model when it is
+installed) on the generated, labeled shoot.
 
-    python -m second_shooter.evaluate            # starting settings: 2 s gap, 6 s span, 10 bits
+    python -m second_shooter.evaluate            # starting settings: 2 s gap, 6 s span, 10 bits, similarity 0.5
     python -m second_shooter.evaluate --sweep    # gaps 1, 2, 3 s and 6, 10, 14 bits
 
 these are software checks on drawn scenes, not accuracy on real shoots.
@@ -15,8 +16,8 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from . import grouping, synthetic
-from .grouping import METHODS, Settings
+from . import grouping, looks, synthetic
+from .grouping import LOOK_METHOD, METHODS, Settings
 from .importer import run_import
 from .metrics import GroupingScore, score_grouping
 from .project import Project
@@ -36,7 +37,8 @@ def prepare(workdir: Path) -> tuple[Project, dict[str, str], synthetic.Shoot]:
 
 
 def predict(project: Project, method: str, settings: Settings) -> dict[str, int]:
-    members = grouping.group_frames(grouping.load_frames(project.conn), method, settings)
+    version = looks.VERSION if method == LOOK_METHOD else None
+    members = grouping.group_frames(grouping.load_frames(project.conn, version), method, settings)
     return {m.photo_id: m.group_no for m in members}
 
 
@@ -60,9 +62,9 @@ def describe(truth: dict[str, str], predicted: dict[str, int]) -> list[str]:
 
 
 def row(method: str, settings: Settings, s: GroupingScore) -> str:
-    hash_bits = "  -" if method == "time" else f"{settings.max_bits:3d}"
+    look = {"time": "          -", "time+phash": f"{settings.max_bits:6d} bits", LOOK_METHOD: f"{settings.min_look:6.2f} cos"}
     return (
-        f"{method:11s} {settings.gap_s:4g} s {hash_bits} bits  "
+        f"{method:11s} {settings.gap_s:4g} s {look[method]}  "
         f"precision {_pct(s.precision)}  recall {_pct(s.recall)}  "
         f"wrong-merge pairs {s.false_merges:4d}  split pairs {s.false_splits:4d}  "
         f"mixed groups {s.mixed_groups:2d}  split bursts {s.fragmented_bursts:2d}"
@@ -86,9 +88,13 @@ def main(argv: list[str] | None = None) -> int:
             grid = [Settings(gap, 6.0, b) for gap in (1.0, 2.0, 3.0) for b in (6, 10, 14)]
         else:
             grid = [Settings()]
+        methods = METHODS if looks.model_ready() else tuple(m for m in METHODS if m != LOOK_METHOD)
+        if LOOK_METHOD not in methods:
+            print(f"(the look model is not installed, so time+dinov2 is left out: {looks.GET_MODEL})")
+            print()
         for settings in grid:
-            for method in METHODS:
-                if method == "time" and settings.max_bits != grid[0].max_bits:
+            for method in methods:
+                if method != "time+phash" and settings.max_bits != grid[0].max_bits:
                     continue
                 pred = predict(project, method, settings)
                 print(row(method, settings, score_grouping(truth, pred)))

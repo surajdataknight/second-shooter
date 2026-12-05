@@ -11,6 +11,8 @@ export const REASONS: Record<string, string> = {
   span: 'new group: span limit',
   bits_prev: 'new group: looks different from the previous photo',
   bits_first: "new group: looks different from the group's first photo",
+  look_prev: 'new group: looks different from the previous photo',
+  look_first: "new group: looks different from the group's first photo",
   no_time: 'a group of its own',
 };
 
@@ -35,6 +37,7 @@ export function headerText(g: Shown, photos: Map<string, PhotoInfo>, keeps: Set<
 
 export interface Counts {
   importing: boolean;
+  importStage: 'files' | 'looks';
   importDone: number;
   importTotal: number;
   photos: number;
@@ -43,11 +46,15 @@ export interface Counts {
   closeCalls: number;
   failed: number;
   kept: number;
+  lookModel: boolean;
 }
 
 export function statusText(c: Counts): string {
   const parts: string[] = [];
-  if (c.importing) parts.push(`Importing ${c.importDone} / ${c.importTotal}`);
+  if (c.importing) {
+    const doing = c.importStage === 'looks' ? 'Comparing looks' : 'Importing';
+    parts.push(`${doing} ${c.importDone} / ${c.importTotal}`);
+  }
   parts.push(`${c.photos} photos`);
   if (!c.incoming) {
     parts.push(`${c.groups} groups`);
@@ -55,6 +62,7 @@ export function statusText(c: Counts): string {
   }
   if (c.kept) parts.push(`${c.kept} kept (Ctrl+E exports them)`);
   if (c.failed) parts.push(`${c.failed} could not be read`);
+  if (!c.lookModel) parts.push('look model not installed: .\\.venv\\Scripts\\python -m second_shooter --get-model');
   return parts.join(SEP);
 }
 
@@ -63,7 +71,10 @@ export function detailText(info: PhotoInfo, member: Member | undefined, closeCal
   if (member !== undefined) {
     let text = REASONS[member.reason] ?? member.reason;
     if (member.gap_s !== null) {
-      text += ` (gap ${member.gap_s.toFixed(2)} s, look ${member.bits_prev}/${member.bits_first} bits)`;
+      const look = member.look_prev !== null && member.look_first !== null
+        ? `similarity ${member.look_prev.toFixed(2)}/${member.look_first.toFixed(2)}`
+        : `look ${member.bits_prev}/${member.bits_first} bits`;
+      text += ` (gap ${member.gap_s.toFixed(2)} s, ${look})`;
     }
     parts.push(text);
   }

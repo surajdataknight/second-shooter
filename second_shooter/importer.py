@@ -1,7 +1,9 @@
-"""import a photo folder: fingerprints, capture metadata, thumbnails and perceptual hashes.
+"""import a photo folder: fingerprints, capture metadata, thumbnails and perceptual hashes, then
+the look model's vectors (when it is installed) from the thumbnails.
 
 originals are only opened for reading. a run can be stopped at any point and started again:
-finished files are committed in small batches and skipped next time when size and mtime match.
+finished files are committed in small batches and skipped next time when size and mtime match;
+a photo's vector is made once per model version.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from typing import Callable
 import imagehash
 from PIL import Image, ImageOps
 
+from . import looks
 from .exifdata import Capture, read_capture, sequence_number
 from .project import Project, now_iso
 
@@ -36,6 +39,8 @@ COMMIT_EVERY_N = 50
 COMMIT_FIRST_ONE_BY_ONE = 50
 # folder a camera makes inside DCIM: 100-999 plus five characters, e.g. 100CANON
 DCF_FOLDER = re.compile(r"^[1-9][0-9]{2}[A-Z0-9_]{5}$", re.IGNORECASE)
+# thumbnails per pass of the look model, and so per commit
+LOOK_BATCH = 8
 
 EventSink = Callable[[str, dict], None]
 
@@ -74,6 +79,7 @@ class ImportSummary:
     unchanged: int = 0
     failed: int = 0
     missing: int = 0
+    looked: int = 0  # photos given a look-model vector
     failures: list[tuple[str, str]] = field(default_factory=list)
 
 
@@ -115,8 +121,10 @@ def decode(data: bytes) -> tuple[Decoded, Image.Image]:
 
 
 def warm_up() -> None:
-    """load what hashing needs ahead of the first photo: imagehash loads scipy on its first call."""
+    """load what an import needs ahead of the first photo: imagehash loads scipy on its first call; then the look
+    model, which the import uses once its files are read."""
     imagehash.phash(Image.new("L", (64, 64)))
+    looks.embedder()
 
 
 def save_thumb(im: Image.Image, thumb_path: Path) -> None:
@@ -370,11 +378,13 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
             emit(kind, data)
         emit("progress", {"done": done, "total": len(entries)})
 
-    with conn:
-        if not cancelled:
+    if not cancelled:
+        with conn:
             summary.missing = conn.execute(
                 "UPDATE files SET status = 'missing' WHERE last_run != ? AND status != 'missing'", (run_id,)
             ).rowcount
+        cancelled = not _add_looks(project, conn, summary, cancel, emit)
+    with conn:
         summary.status = "cancelled" if cancelled else "done"
         conn.execute(
             "UPDATE import_runs SET status = ?, finished_at = ?, files_seen = ?, files_new = ?, "
@@ -384,6 +394,46 @@ def _import(project, conn, summary, cancel, emit, workers) -> None:
                 summary.unchanged, summary.failed, summary.missing, run_id,
             ),
         )
+
+
+def _add_looks(project, conn, summary, cancel, emit) -> bool:
+    """the look model's vector for each present photo that has none, from its thumbnail; nothing when the model is
+    not installed. false when stopped. a thumbnail that cannot be read leaves its photo without a vector, so it
+    joins its neighbours on time alone."""
+    if not looks.model_ready():
+        return True
+    todo = conn.execute(
+        "SELECT p.photo_id, p.sha256 FROM photos p WHERE EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.photo_id "
+        "AND f.status = 'ok') AND NOT EXISTS (SELECT 1 FROM look_vectors v WHERE v.photo_id = p.photo_id AND "
+        "v.version = ?) ORDER BY p.photo_id",
+        (looks.VERSION,),
+    ).fetchall()
+    if not todo:
+        return True
+    # shown before the model loads: right after the window starts, loading can take a few seconds
+    emit("progress", {"done": 0, "total": len(todo), "stage": "looks"})
+    model = looks.embedder()
+    for i in range(0, len(todo), LOOK_BATCH):
+        if cancel is not None and cancel.is_set():
+            return False
+        ids, images = [], []
+        for photo_id, sha in todo[i : i + LOOK_BATCH]:
+            try:
+                with Image.open(project.thumb_path(sha)) as im:
+                    images.append(im.convert("RGB"))
+                ids.append(photo_id)
+            except OSError:
+                continue
+        if images:
+            vectors = model.vectors(images)
+            with conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO look_vectors (photo_id, version, vector) VALUES (?, ?, ?)",
+                    [(pid, looks.VERSION, looks.to_blob(v)) for pid, v in zip(ids, vectors)],
+                )
+            summary.looked += len(ids)
+        emit("progress", {"done": min(i + LOOK_BATCH, len(todo)), "total": len(todo), "stage": "looks"})
+    return True
 
 
 class ImportJob:

@@ -1,8 +1,10 @@
-"""burst grouping per camera: capture time alone, or time plus a 64-bit perceptual hash.
+"""burst grouping per camera: capture time alone, or time plus a look check.
 
 a frame joins the open group when it is within gap_s of the previous frame, within span_s of the
-group's first frame and (with the hash) within max_bits of both. the numbers are starting
-hypotheses, stored with every run so a result can be reproduced.
+group's first frame and, with a look check, looks like both: with the 64-bit perceptual hash, within
+max_bits of each; with the dinov2 model (looks.py), a cosine similarity of at least min_look to each.
+a frame or neighbour with no model vector joins on time alone. the numbers are starting hypotheses,
+stored with every run so a result can be reproduced.
 """
 
 from __future__ import annotations
@@ -12,12 +14,15 @@ import math
 import sqlite3
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
-from . import __version__
+import numpy as np
+
+from . import __version__, looks
 from .project import now_iso
 
-METHODS = ("time", "time+phash")
+LOOK_METHOD = "time+dinov2"
+METHODS = ("time", "time+phash", LOOK_METHOD)
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,7 @@ class Settings:
     gap_s: float = 2.0
     span_s: float = 6.0
     max_bits: int = 10
+    min_look: float = 0.5
 
 
 @dataclass
@@ -35,6 +41,7 @@ class Frame:
     seq_no: int | None
     phash: int
     path: str = ""
+    look: np.ndarray | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -46,6 +53,8 @@ class Member:
     bits_prev: int | None
     bits_first: int | None
     reason: str
+    look_prev: float | None = None
+    look_first: float | None = None
 
 
 @dataclass
@@ -96,6 +105,7 @@ def group_frames(frames: list[Frame], method: str, settings: Settings = Settings
             gap = round(f.capture_s - prev.capture_s, 3)
             span = round(f.capture_s - first.capture_s, 3)
             bp, bf = bits(f.phash, prev.phash), bits(f.phash, first.phash)
+            lp, lf = looks.similarity(f.look, prev.look), looks.similarity(f.look, first.look)
             if gap > settings.gap_s:
                 reason = "gap"
             elif span > settings.span_s:
@@ -104,6 +114,10 @@ def group_frames(frames: list[Frame], method: str, settings: Settings = Settings
                 reason = "bits_prev"
             elif method == "time+phash" and bf > settings.max_bits:
                 reason = "bits_first"
+            elif method == LOOK_METHOD and lp is not None and lp < settings.min_look:
+                reason = "look_prev"
+            elif method == LOOK_METHOD and lf is not None and lf < settings.min_look:
+                reason = "look_first"
             else:
                 reason = "joined"
             if reason == "joined":
@@ -112,13 +126,14 @@ def group_frames(frames: list[Frame], method: str, settings: Settings = Settings
                 group_no += 1
                 first = f
                 pos = 0
-            members.append(Member(f.photo_id, group_no, pos, gap, bp, bf, reason))
+            members.append(Member(f.photo_id, group_no, pos, gap, bp, bf, reason, lp, lf))
             prev = f
     return members
 
 
 def uncertain(
-    members: list[Member], method: str, settings: Settings, time_margin_s: float = 0.5, bits_margin: int = 2
+    members: list[Member], method: str, settings: Settings, time_margin_s: float = 0.5, bits_margin: int = 2,
+    look_margin: float = 0.05,
 ) -> list[tuple[str, str, str]]:
     """neighbour pairs (previous, frame, why) whose join or break was a close call."""
     out = []
@@ -134,10 +149,18 @@ def uncertain(
             or abs(m.bits_first - settings.max_bits) <= bits_margin
         ):
             why = f"look difference {m.bits_prev}/{m.bits_first} bits is near {settings.max_bits}"
+        elif method == LOOK_METHOD and m.reason != "gap" and any(
+            v is not None and abs(v - settings.min_look) <= look_margin for v in (m.look_prev, m.look_first)
+        ):
+            why = f"look similarity {_two(m.look_prev)}/{_two(m.look_first)} is near {settings.min_look:g}"
         else:
             continue
         out.append((prev.photo_id, m.photo_id, why))
     return out
+
+
+def _two(v: float | None) -> str:
+    return "-" if v is None else f"{v:.2f}"
 
 
 def folder_of(path: str) -> str:
@@ -179,8 +202,14 @@ def anchors(frames: list[Frame]) -> dict[str, tuple[str, int]]:
 # database side
 
 
-def load_frames(conn: sqlite3.Connection) -> list[Frame]:
-    """photos with at least one readable file present."""
+def load_frames(conn: sqlite3.Connection, look_version: str | None = None) -> list[Frame]:
+    """photos with at least one readable file present; with look_version, each with its model vector if it has one."""
+    vectors = {}
+    if look_version is not None:
+        vectors = {
+            pid: looks.from_blob(blob)
+            for pid, blob in conn.execute("SELECT photo_id, vector FROM look_vectors WHERE version = ?", (look_version,))
+        }
     rows = conn.execute(
         "SELECT p.photo_id, COALESCE(c.joined_to, c.camera_id) AS lane, p.capture_s, p.seq_no, p.phash, "
         "MIN(f.rel_path) AS path "
@@ -189,19 +218,36 @@ def load_frames(conn: sqlite3.Connection) -> list[Frame]:
         "GROUP BY p.photo_id"
     )
     return [
-        Frame(r["photo_id"], r["lane"], r["capture_s"], r["seq_no"], int(r["phash"], 16), r["path"])
+        Frame(
+            r["photo_id"], r["lane"], r["capture_s"], r["seq_no"], int(r["phash"], 16), r["path"],
+            vectors.get(r["photo_id"]),
+        )
         for r in rows
     ]
+
+
+def missing_looks(conn: sqlite3.Connection) -> int:
+    """photos with a readable file but no vector from the current model."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM photos p WHERE EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.photo_id AND "
+        "f.status = 'ok') AND NOT EXISTS (SELECT 1 FROM look_vectors v WHERE v.photo_id = p.photo_id AND "
+        "v.version = ?)",
+        (looks.VERSION,),
+    ).fetchone()[0]
 
 
 def run_grouping(
     conn: sqlite3.Connection, method: str = "time+phash", settings: Settings = Settings(), activate: bool = True
 ) -> int:
-    members = group_frames(load_frames(conn), method, settings)
+    look_version = looks.VERSION if method == LOOK_METHOD else None
+    members = group_frames(load_frames(conn, look_version), method, settings)
     lanes = camera_lanes(conn)
     own = dict(conn.execute("SELECT camera_id, clock_offset_s FROM cameras"))
     offsets = {str(cid): own[lane] for cid, lane in lanes.items()}
-    versions = sorted(r[0] for r in conn.execute("SELECT DISTINCT hash_version FROM photos"))
+    if look_version is not None:
+        versions = [look_version]
+    else:
+        versions = sorted(r[0] for r in conn.execute("SELECT DISTINCT hash_version FROM photos"))
     with conn:
         gid = conn.execute(
             "INSERT INTO grouping_runs (created_at, method, settings, hash_version, clock_offsets, lanes, "
@@ -212,9 +258,13 @@ def run_grouping(
             ),
         ).lastrowid
         conn.executemany(
-            "INSERT INTO auto_members (grouping_id, photo_id, group_no, pos, gap_s, bits_prev, bits_first, reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(gid, m.photo_id, m.group_no, m.pos, m.gap_s, m.bits_prev, m.bits_first, m.reason) for m in members],
+            "INSERT INTO auto_members (grouping_id, photo_id, group_no, pos, gap_s, bits_prev, bits_first, reason, "
+            "look_prev, look_first) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (gid, m.photo_id, m.group_no, m.pos, m.gap_s, m.bits_prev, m.bits_first, m.reason, m.look_prev,
+                 m.look_first)
+                for m in members
+            ],
         )
         if activate:
             conn.execute("UPDATE grouping_runs SET active = (grouping_id = ?)", (gid,))
@@ -231,7 +281,10 @@ def stored_members(conn: sqlite3.Connection, grouping_id: int) -> list[Member]:
         "SELECT * FROM auto_members WHERE grouping_id = ? ORDER BY group_no, pos", (grouping_id,)
     )
     return [
-        Member(r["photo_id"], r["group_no"], r["pos"], r["gap_s"], r["bits_prev"], r["bits_first"], r["reason"])
+        Member(
+            r["photo_id"], r["group_no"], r["pos"], r["gap_s"], r["bits_prev"], r["bits_first"], r["reason"],
+            r["look_prev"], r["look_first"],
+        )
         for r in rows
     ]
 

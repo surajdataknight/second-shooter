@@ -60,7 +60,7 @@ def test_open_imports_and_sends_photos_then_the_sheet(engine, sent, project, sho
     assert sent[-1]["failed"] == len(shoot.broken)
     assert {p["photo_id"] for p in sheet["photos"]} == set(announced)
     assert sorted(pid for g in sheet["groups"] for pid in g["photo_ids"]) == sorted(announced)
-    assert sheet["close_calls"] and sheet["method"] == "time+phash"
+    assert sheet["close_calls"] and sheet["method"] == "time" and sheet["look_model"] is False
     copies = {p["path"]: p["copies"] for p in sheet["photos"]}
     assert max(copies.values()) == 2
 

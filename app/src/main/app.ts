@@ -194,8 +194,12 @@ function buildMenu(send: (a: MenuAction) => void, quit: () => void): Menu {
         { type: 'separator' },
         { label: 'Group by time only', id: 'method:time', type: 'radio', click: () => send('method:time') },
         {
-          label: 'Group by time and look (perceptual hash)', id: 'method:time+phash', type: 'radio', checked: true,
+          label: 'Group by time and look (perceptual hash)', id: 'method:time+phash', type: 'radio',
           click: () => send('method:time+phash'),
+        },
+        {
+          label: 'Group by time and look (DINOv2 model)', id: 'method:time+dinov2', type: 'radio', checked: true,
+          click: () => send('method:time+dinov2'),
         },
         item('Regroup now', 'regroup'),
       ],
@@ -247,7 +251,8 @@ export async function start(opts: StartOptions): Promise<Running> {
     const radio = menu.getMenuItemById(`method:${m}`);
     if (radio !== null) radio.checked = true;
   };
-  // the protocol serves the thumbnails of the project the engine has open; the radio shows its grouping method
+  // the protocol serves the thumbnails of the project the engine has open; the radio shows its grouping method,
+  // also after a method is refused
   const observe = (value: unknown): void => {
     if (value === null || typeof value !== 'object') return;
     const v = value as { project?: ProjectInfo; sheet?: { method?: Method }; method?: Method };
@@ -269,7 +274,10 @@ export async function start(opts: StartOptions): Promise<Running> {
     }
     const reply = await engine.request(cmd as string, args ?? {});
     if (reply.ok) observe(reply.result);
-    else if (reply.error.has_project === false) thumbs = source = exportsFolder = null;
+    else {
+      observe(reply.error);
+      if (reply.error.has_project === false) thumbs = source = exportsFolder = null;
+    }
     return reply;
   });
   ipcMain.handle('pick-folder', (e, title: unknown, near: unknown) =>

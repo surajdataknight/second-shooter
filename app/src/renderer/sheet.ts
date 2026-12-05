@@ -50,8 +50,10 @@ export class ContactSheet {
   incoming: string[] = [];
   members: Record<string, Member> = {};
   closeCalls: Record<string, string> = {};
-  method: Method = 'time+phash';
+  method: Method = 'time+dinov2';
+  lookModel = true;
   importing = false;
+  importStage: 'files' | 'looks' = 'files';
   importTotal = 0;
   importDone = 0;
   failed = 0;
@@ -169,6 +171,7 @@ export class ContactSheet {
     this.closeCalls = s.close_calls;
     this.groups = s.groups;
     this.method = s.method;
+    this.lookModel = s.look_model;
     this.keeps = new Set(s.keeps);
     this.thumbRound += 1;
     this.relayout();
@@ -179,6 +182,7 @@ export class ContactSheet {
   importStarted(): void {
     this.importing = true;
     this.incoming = [];
+    this.importStage = 'files';
     this.importTotal = 0;
     this.importDone = 0;
     this.updateStatus();
@@ -192,7 +196,9 @@ export class ContactSheet {
           this.importTotal = ev.total;
           this.failed = 0;
         } else if (ev.kind === 'progress') {
+          this.importStage = ev.stage;
           this.importDone = ev.done;
+          this.importTotal = ev.total;
         } else {
           this.failed += ev.count;
         }
@@ -550,9 +556,9 @@ export class ContactSheet {
   }
 
   async regroup(method?: Method): Promise<void> {
-    if (method !== undefined) this.method = method;
     const r = await this.call('regroup', method === undefined ? {} : { method });
     await this.settle(r, (s) => {
+      if (method !== undefined) this.method = method;
       if (s !== null) this.loadSheet(s);
     });
   }
@@ -569,6 +575,7 @@ export class ContactSheet {
     } else {
       this.statusEl.textContent = statusText({
         importing: this.importing,
+        importStage: this.importStage,
         importDone: this.importDone,
         importTotal: this.importTotal,
         photos: this.photos.size,
@@ -577,6 +584,7 @@ export class ContactSheet {
         closeCalls: Object.keys(this.closeCalls).length,
         failed: this.failed,
         kept: this.keeps.size,
+        lookModel: this.lookModel,
       });
     }
     this.updateDetail();

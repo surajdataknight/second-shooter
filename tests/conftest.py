@@ -1,14 +1,63 @@
 import hashlib
+import os
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PIL import Image
 
-from second_shooter import synthetic
+from second_shooter import looks, synthetic
 from second_shooter.project import Project
 
 TWIN = ("Synthetic", "Twin", None)
+# where --get-model puts the look model on this pc, before the tests point the app elsewhere
+INSTALLED_MODELS = looks.models_root()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_look_model(tmp_path_factory):
+    """tests, and the engines the window tests start, see no look model unless a test asks for one."""
+    old = os.environ.get(looks.MODELS_ENV)
+    os.environ[looks.MODELS_ENV] = str(tmp_path_factory.mktemp("no-models"))
+    yield
+    if old is None:
+        os.environ.pop(looks.MODELS_ENV, None)
+    else:
+        os.environ[looks.MODELS_ENV] = old
+
+
+class FakeEmbedder:
+    """stands in for the model: a vector from the thumbnail's coarse grey layout, so alike pictures score high."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def vectors(self, images):
+        self.calls += 1
+        out = []
+        for im in images:
+            v = np.asarray(im.convert("L").resize((8, 8)), dtype=np.float32).ravel()
+            v = v - v.mean()
+            out.append(v / (np.linalg.norm(v) or 1.0))
+        return np.array(out, dtype=np.float32)
+
+
+@pytest.fixture
+def fake_model(monkeypatch) -> FakeEmbedder:
+    fake = FakeEmbedder()
+    monkeypatch.setattr(looks, "model_ready", lambda: True)
+    monkeypatch.setattr(looks, "embedder", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def installed_model(monkeypatch):
+    """the real look model, where --get-model put it; skipped when it is not there."""
+    monkeypatch.setenv(looks.MODELS_ENV, str(INSTALLED_MODELS))
+    if not looks.model_ready():
+        pytest.skip(f"the look model is not installed: {looks.GET_MODEL}")
+    return looks.model_dir()
 
 
 def one_body_two_folders(src: Path, t0: float = 1_800_000_000.0, frames: range = range(6)) -> None:

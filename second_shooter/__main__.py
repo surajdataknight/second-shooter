@@ -3,6 +3,7 @@
     python -m second_shooter                    # empty window: Project > New... or Open...
     python -m second_shooter D:/path/project    # open a project folder
     python -m second_shooter --demo FOLDER      # make a generated shoot in FOLDER and open it
+    python -m second_shooter --get-model        # download the look model once (about 88 MB), then stay offline
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import synthetic
+from . import looks, synthetic
 from .project import DB_NAME, Project, ProjectError
 
 APP = Path(__file__).resolve().parent.parent / "app"
@@ -65,7 +66,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("project", nargs="?", type=Path, help="project folder to open")
     ap.add_argument("--demo", type=Path, metavar="FOLDER",
                     help="make a generated shoot in FOLDER/photos with its project in FOLDER/project, then open it")
+    ap.add_argument("--get-model", action="store_true",
+                    help="download the look model (DINOv2, about 88 MB) once, check it, and exit")
     args = ap.parse_args(argv)
+    if args.get_model:
+        return get_model()
     try:
         electron_path()
         check_build()
@@ -85,6 +90,18 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     env.pop("ELECTRON_RUN_AS_NODE", None)  # set, it would make electron run as plain node
     return subprocess.call(window_command(folder), env=env)
+
+
+def get_model() -> int:
+    print(f"look model {looks.REPO} at revision {looks.REVISION}")
+    print(f"into {looks.model_dir()}")
+    try:
+        looks.fetch()
+    except looks.FetchError as e:
+        print(f"stopped: {e}", file=sys.stderr)
+        return 1
+    print("done: new projects group by time and look (DINOv2)")
+    return 0
 
 
 if __name__ == "__main__":

@@ -485,8 +485,12 @@ const scenarios: Record<string, () => Promise<void>> = {
     const checked = (): Record<string, boolean> => ({
       time: run.menu.getMenuItemById('method:time')!.checked,
       phash: run.menu.getMenuItemById('method:time+phash')!.checked,
+      dinov2: run.menu.getMenuItemById('method:time+dinov2')!.checked,
     });
     out.radio_at_start = checked();
+    await menu('method:time+dinov2'); // without the look model: a message names the command, the radio goes back
+    await idle();
+    out.dinov2 = { status: (await snap()).status, radio: checked() };
     await menu('method:time');
     await idle();
     out.time = { status: (await snap()).status, radio: checked() };

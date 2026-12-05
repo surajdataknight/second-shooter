@@ -20,8 +20,8 @@ import traceback
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import export, grouping, importer, review
-from .grouping import METHODS, Settings
+from . import export, grouping, importer, looks, review
+from .grouping import LOOK_METHOD, METHODS, Settings
 from .importer import ImportJob
 from .project import Project, ProjectError
 
@@ -32,6 +32,11 @@ BAD_SECONDS = "Enter a number of seconds, e.g. -90 or 12.5"
 NOTHING_KEPT = "Nothing is kept yet. Press K on a photo to keep it, then export again."
 NOTHING_TO_UNDO = "nothing to undo"
 NOTHING_TO_REDO = "nothing to redo"
+NO_MODEL = (
+    "The look model (DINOv2) is not installed, so photos are grouped by time only. To install it once, run in "
+    f"PowerShell, from the app's folder:\n{looks.GET_MODEL}"
+)
+LOOKING_FIRST = "Comparing looks first; the groups update when that ends."
 STOP_WAIT_S = 10
 FLUSH_EVERY_S = 0.1
 
@@ -81,7 +86,7 @@ class Engine:
         self.job: ImportJob | None = None
         self.job_no = 0
         self.importing = False
-        self.method = "time+phash"
+        self.method = default_method()
         self.known: set[str] = set()  # photos the window has been told about
         # loads while the user picks a folder, so the first photo of an import is not held up by it
         threading.Thread(target=importer.warm_up, name="warm-up", daemon=True).start()
@@ -180,6 +185,8 @@ class Engine:
         run = conn.execute("SELECT method FROM grouping_runs WHERE active = 1").fetchone()
         if run:
             self.method = run["method"]
+        if self.method == LOOK_METHOD and not looks.model_ready():
+            self.method = "time"
         sheet = self._sheet()
         missing = not project.source.is_dir()
         if not missing:
@@ -217,7 +224,10 @@ class Engine:
         members = {}
         if gid:
             members = {
-                m.photo_id: {"reason": m.reason, "gap_s": m.gap_s, "bits_prev": m.bits_prev, "bits_first": m.bits_first}
+                m.photo_id: {
+                    "reason": m.reason, "gap_s": m.gap_s, "bits_prev": m.bits_prev, "bits_first": m.bits_first,
+                    "look_prev": m.look_prev, "look_first": m.look_first,
+                }
                 for m in grouping.stored_members(conn, gid)
             }
         manual = {r[0] for r in conn.execute("SELECT photo_id FROM manual_groups")}
@@ -225,7 +235,7 @@ class Engine:
         groups = [{"photo_ids": g.photo_ids, "manual": g.manual} for g in grouping.effective_groups(conn, gid)]
         return {
             "photos": photos, "members": members, "close_calls": close_calls, "groups": groups, "method": self.method,
-            "keeps": sorted(review.kept(conn)),
+            "keeps": sorted(review.kept(conn)), "look_model": looks.model_ready(),
         }
 
     # import
@@ -289,7 +299,10 @@ class Engine:
         if kind == "start":
             self._emit({"event": "import", "kind": "start", "total": data["total"]})
         elif kind == "progress":
-            self._emit({"event": "import", "kind": "progress", "done": data["done"], "total": data["total"]})
+            self._emit({
+                "event": "import", "kind": "progress", "done": data["done"], "total": data["total"],
+                "stage": data.get("stage", "files"),
+            })
         elif kind == "photo":
             pid = data["photo_id"]
             if pid not in self.known:
@@ -302,7 +315,8 @@ class Engine:
         elif kind == "done":
             self.importing = False
             summary = data["summary"]
-            if summary.new or summary.changed or summary.missing or grouping.active_grouping(conn) is None:
+            looked = summary.looked and self.method == LOOK_METHOD
+            if summary.new or summary.changed or summary.missing or looked or grouping.active_grouping(conn) is None:
                 grouping.run_grouping(conn, self.method, self._settings())
             self._emit({"event": "import_done", "failed": summary.failed, "sheet": self._sheet()})
         elif kind == "error":
@@ -336,11 +350,18 @@ class Engine:
         if method is not None:
             if method not in METHODS:
                 raise Refused("bug", f"unknown method {method!r}")
+            if method == LOOK_METHOD and not looks.model_ready():
+                # the window puts its menu back to the method in use
+                raise Refused("info", NO_MODEL, method=self.method)
             # chosen even when the regroup must wait: the end of the import groups with it
             self.method = method
         if self.project is None:
             return None
         self._editable(BUSY_REGROUP)
+        if self.method == LOOK_METHOD and grouping.missing_looks(self.project.conn):
+            # photos imported before the model was installed: the import makes their vectors, then groups
+            self._start_import()
+            raise Refused("busy", LOOKING_FIRST)
         grouping.run_grouping(self.project.conn, self.method, self._settings())
         return self._sheet()
 
@@ -434,6 +455,11 @@ class Engine:
         if joined:
             grouping.run_grouping(conn, self.method, self._settings())
         return self._sheet()
+
+
+def default_method() -> str:
+    """what a new project groups by: time and the look model when it is installed, else time alone."""
+    return LOOK_METHOD if looks.model_ready() else "time"
 
 
 def main() -> int:

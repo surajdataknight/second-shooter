@@ -77,9 +77,18 @@ def test_open_needs_a_project(tmp_path):
         Project.open(tmp_path)
 
 
+def v3_schema() -> str:
+    """the tables before the look model: two grouping methods, no similarities, no vectors."""
+    v3 = SCHEMA.replace("'time', 'time+phash', 'time+dinov2'", "'time', 'time+phash'")
+    v3 = v3.replace("    look_prev   REAL,\n    look_first  REAL,\n", "")
+    v3 = v3[: v3.index("-- the look model's vector")] + v3[v3.index("-- photos the user placed by hand") :]
+    assert "'time+dinov2')" not in v3 and "CREATE TABLE look_vectors" not in v3 and "look_prev   REAL" not in v3
+    return v3
+
+
 def v2_schema() -> str:
     """the tables before keep marks: edits were split and merge only, no keeps or exports."""
-    v2 = SCHEMA.replace("'split', 'merge', 'keep', 'unkeep', 'undo'", "'split', 'merge'")
+    v2 = v3_schema().replace("'split', 'merge', 'keep', 'unkeep', 'undo'", "'split', 'merge'")
     v2 = v2[: v2.index("-- pictures the user keeps")]
     assert "keeps" not in v2 and "exports" not in v2 and "'undo'" not in v2
     return v2
@@ -87,7 +96,7 @@ def v2_schema() -> str:
 
 def make_old_project(folder, source, version: int):
     """a project as an older version of the tables left it."""
-    tables = v2_schema()
+    tables = v3_schema() if version == 3 else v2_schema()
     if version == 1:
         tables = tables.replace(",\n    joined_to      INTEGER REFERENCES cameras (camera_id)", "")
         tables = tables.replace("    lanes         TEXT,\n", "")
@@ -121,7 +130,7 @@ def test_older_project_is_brought_up_to_date(shoot, tmp_path):
     project = Project.open(folder)
     try:
         conn = project.conn
-        assert project.meta("schema_version") == "3"
+        assert project.meta("schema_version") == "4"
         assert "joined_to" in columns(conn, "cameras") and "lanes" in columns(conn, "grouping_runs")
         assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'camera_folders'").fetchone() is None
         assert [tuple(r) for r in conn.execute("SELECT label, clock_offset_s, joined_to FROM cameras")] == [
@@ -166,7 +175,7 @@ def test_v2_project_keeps_its_edits_and_gains_keeps(shoot, tmp_path):
     project = Project.open(folder)
     try:
         conn = project.conn
-        assert project.meta("schema_version") == "3"
+        assert project.meta("schema_version") == "4"
         rows = [tuple(r) for r in conn.execute("SELECT edit_id, kind, after, undone_by FROM group_edits ORDER BY edit_id")]
         assert rows == [(1, "split", '{"a": 1}', None), (2, "merge", '{"a": 2}', 3), (3, "split", '{"b": 3}', None)]
         assert columns(conn, "keeps") == ["photo_id", "at"]
@@ -182,10 +191,56 @@ def test_v2_project_keeps_its_edits_and_gains_keeps(shoot, tmp_path):
         project.close()
 
 
+def test_v3_project_keeps_its_groups_and_gains_the_look_model(shoot, tmp_path):
+    folder = tmp_path / "project"
+    make_old_project(folder, shoot.root, 3)
+    conn = sqlite3.connect(folder / DB_NAME)
+    with conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("INSERT INTO import_runs (run_id, started_at, status) VALUES (1, 'x', 'done')")
+        conn.execute(
+            "INSERT INTO photos (photo_id, sha256, byte_size, camera_id, width, height, phash, hash_version, first_run) "
+            "VALUES ('p1', 's1', 1, 1, 4, 3, '0', 'h', 1)"
+        )
+        conn.execute(
+            "INSERT INTO grouping_runs VALUES (7, 'x', 'time+phash', '{\"gap_s\": 3.0}', 'h', '{}', '{}', '0.1.0', 1)"
+        )
+        conn.execute("INSERT INTO auto_members VALUES (7, 'p1', 1, 0, NULL, NULL, NULL, 'start')")
+    conn.close()
+    project = Project.open(folder)
+    try:
+        conn = project.conn
+        assert project.meta("schema_version") == "4"
+        # the copied table keeps its runs, and the rows pointing at them survive the copy
+        assert [tuple(r) for r in conn.execute("SELECT grouping_id, method, settings, active FROM grouping_runs")] == [
+            (7, "time+phash", '{"gap_s": 3.0}', 1)
+        ]
+        assert [tuple(r) for r in conn.execute("SELECT grouping_id, photo_id, reason, look_prev FROM auto_members")] == [
+            (7, "p1", "start", None)
+        ]
+        assert columns(conn, "look_vectors") == ["photo_id", "version", "vector"]
+        with conn:
+            conn.execute(
+                "INSERT INTO grouping_runs (created_at, method, settings, clock_offsets, app_version) "
+                "VALUES ('x', 'time+dinov2', '{}', '{}', '0.1.0')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO grouping_runs (created_at, method, settings, clock_offsets, app_version) "
+                "VALUES ('x', 'colour', '{}', '{}', '0.1.0')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):  # members still point at a run
+            conn.execute("INSERT INTO auto_members VALUES (99, 'p1', 1, 0, NULL, NULL, NULL, 'start', NULL, NULL)")
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        project.close()
+
+
 def test_newer_project_is_refused(project):
     with project.conn:
-        project.conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+        project.conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
     folder = project.folder
     project.close()
-    with pytest.raises(ProjectError, match="schema 4 is not supported"):
+    with pytest.raises(ProjectError, match="schema 5 is not supported"):
         Project.open(folder)

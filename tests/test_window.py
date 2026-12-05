@@ -22,6 +22,7 @@ from PIL import Image
 
 from second_shooter import grouping, importer, synthetic
 from second_shooter.__main__ import APP, WindowMissing, electron_path
+from second_shooter.engine import NO_MODEL
 from second_shooter.project import Project, ProjectError
 
 from .conftest import one_body_two_folders, save_with_preview, tree_checksums
@@ -187,9 +188,21 @@ def test_cameras_dialog_joins_one_body_and_regroups(electron, tmp_path):
         p.close()
 
 
-def test_menu_items_and_their_keys(electron, shoot, tmp_path):
+def menus_run(electron, shoot, tmp_path) -> tuple[dict, list[str], list[str]]:
+    """the menus scenario on a new project: what the window showed, its import runs and its grouping methods."""
     folder = tmp_path / "new-project"
     r = drive(electron, tmp_path, "menus", None, folders=[str(shoot.root), str(folder)])
+    p = Project.open(folder)
+    try:
+        runs = [x[0] for x in p.conn.execute("SELECT status FROM import_runs ORDER BY run_id")]
+        methods = [x[0] for x in p.conn.execute("SELECT method FROM grouping_runs ORDER BY grouping_id")]
+    finally:
+        p.close()
+    return r, runs, methods
+
+
+def test_menu_items_and_their_keys(electron, shoot, tmp_path):
+    r, runs, methods = menus_run(electron, shoot, tmp_path)
     assert r["empty"]["state"] == "none" and "Project > New" in r["empty"]["hint"]
     assert r["asked"] == [
         "Choose the folder of photos (it is only read, never changed)",
@@ -199,21 +212,31 @@ def test_menu_items_and_their_keys(electron, shoot, tmp_path):
     expected = len(shoot.truth) - len(shoot.copies)
     assert r["created"]["title"] == "Second Shooter - photos"
     assert f"{expected} photos" in r["created"]["status"]
-    assert r["radio_at_start"] == {"time": False, "phash": True}
-    assert r["time"]["radio"] == {"time": True, "phash": False}
-    assert r["phash"]["radio"] == {"time": False, "phash": True}
-    assert groups_in(r["phash"]["status"]) == groups_in(r["created"]["status"])
+    # no look model in the tests: a new project groups by time alone, and the status line names the command
+    assert "look model not installed: .\\.venv\\Scripts\\python -m second_shooter --get-model" in r["created"]["status"]
+    assert r["radio_at_start"] == {"time": True, "phash": False, "dinov2": False}
+    assert r["dinov2"]["radio"] == {"time": True, "phash": False, "dinov2": False}
+    assert r["dinov2"]["status"] == r["created"]["status"]
+    assert r["messages"] == [{"type": "info", "text": NO_MODEL}]
+    assert r["time"]["radio"] == {"time": True, "phash": False, "dinov2": False}
+    assert r["phash"]["radio"] == {"time": False, "phash": True, "dinov2": False}
+    assert groups_in(r["time"]["status"]) == groups_in(r["created"]["status"])
     assert groups_in(r["time"]["status"]) < groups_in(r["phash"]["status"])  # time alone merges more
     assert r["cancelled"]["status"] == r["phash"]["status"]
-    assert r["messages"] == []
-    p = Project.open(folder)
-    try:
-        runs = [x[0] for x in p.conn.execute("SELECT status FROM import_runs ORDER BY run_id")]
-        methods = [x[0] for x in p.conn.execute("SELECT method FROM grouping_runs ORDER BY grouping_id")]
-    finally:
-        p.close()
     assert runs == ["done", "done"]  # the import of the new project, then F5
-    assert methods == ["time+phash", "time", "time", "time+phash"]
+    assert methods == ["time", "time", "time", "time+phash"]
+
+
+def test_menu_with_the_look_model_installed(electron, shoot, tmp_path, installed_model):
+    r, runs, methods = menus_run(electron, shoot, tmp_path)
+    assert "look model" not in r["created"]["status"]
+    assert r["radio_at_start"] == {"time": False, "phash": False, "dinov2": True}
+    assert r["dinov2"]["radio"] == {"time": False, "phash": False, "dinov2": True}
+    assert r["messages"] == []
+    # on drawn scenes the model scores retakes as alike, so it groups like time alone
+    assert groups_in(r["created"]["status"]) == groups_in(r["time"]["status"]) < groups_in(r["phash"]["status"])
+    assert runs == ["done", "done"]
+    assert methods == ["time+dinov2", "time+dinov2", "time", "time", "time+phash"]
 
 
 def test_keep_compare_undo_and_export_in_the_window(electron, project, shoot, tmp_path):

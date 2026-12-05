@@ -76,6 +76,7 @@ function onMenu(a: MenuAction): void {
     case 'next': sheet.nextCloseCall(); break;
     case 'method:time': void sheet.regroup('time'); break;
     case 'method:time+phash': void sheet.regroup('time+phash'); break;
+    case 'method:time+dinov2': void sheet.regroup('time+dinov2'); break;
     case 'regroup': void sheet.regroup(); break;
     case 'cameras': void showCameras(sheet); break;
   }

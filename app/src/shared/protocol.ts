@@ -1,6 +1,6 @@
 // messages between the window and the engine (second_shooter/engine.py), and the api the preload gives the page
 
-export type Method = 'time' | 'time+phash';
+export type Method = 'time' | 'time+phash' | 'time+dinov2';
 
 export interface PhotoInfo {
   photo_id: string;
@@ -16,6 +16,9 @@ export interface Member {
   gap_s: number | null;
   bits_prev: number | null;
   bits_first: number | null;
+  // cosine similarity of the look model's vectors, in time+dinov2 groupings
+  look_prev: number | null;
+  look_first: number | null;
 }
 
 export interface SheetGroup {
@@ -30,6 +33,8 @@ export interface Sheet {
   groups: SheetGroup[];
   method: Method;
   keeps: string[];
+  // whether the look model (DINOv2) is installed
+  look_model: boolean;
 }
 
 export interface ProjectInfo {
@@ -106,13 +111,15 @@ export interface EngineError {
   kind: 'project' | 'error' | 'bug' | 'engine' | 'info' | 'busy' | 'bell' | 'none';
   message: string;
   has_project?: boolean;
+  // a refused grouping method: the one still in use
+  method?: Method;
 }
 
 export type Reply<T> = { ok: true; result: T } | { ok: false; error: EngineError };
 
 export type EngineEvent =
   | { event: 'import'; kind: 'start'; total: number }
-  | { event: 'import'; kind: 'progress'; done: number; total: number }
+  | { event: 'import'; kind: 'progress'; done: number; total: number; stage: 'files' | 'looks' }
   | { event: 'import'; kind: 'failed'; count: number }
   | { event: 'photos'; photos: PhotoInfo[] }
   | { event: 'import_done'; failed: number; sheet: Sheet }
@@ -123,7 +130,7 @@ export type MenuAction =
   | 'new' | 'open' | 'export'
   | 'undo' | 'redo' | 'keep' | 'compare'
   | 'rescan' | 'stop' | 'failed'
-  | 'split' | 'merge' | 'next' | 'method:time' | 'method:time+phash' | 'regroup'
+  | 'split' | 'merge' | 'next' | 'method:time' | 'method:time+phash' | 'method:time+dinov2' | 'regroup'
   | 'cameras';
 
 export type MessageType = 'error' | 'warning' | 'info';

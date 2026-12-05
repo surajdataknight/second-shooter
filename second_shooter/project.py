@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_NAME = "project.sqlite"
 LOCK_NAME = "project.lock"
 
@@ -78,10 +78,11 @@ CREATE TABLE files (
 );
 CREATE INDEX files_photo ON files (photo_id);
 
+-- hash_version: the version of the look signal the run compared (the hash, or the model for time+dinov2)
 CREATE TABLE grouping_runs (
     grouping_id   INTEGER PRIMARY KEY,
     created_at    TEXT NOT NULL,
-    method        TEXT NOT NULL CHECK (method IN ('time', 'time+phash')),
+    method        TEXT NOT NULL CHECK (method IN ('time', 'time+phash', 'time+dinov2')),
     settings      TEXT NOT NULL,
     hash_version  TEXT,
     clock_offsets TEXT NOT NULL,
@@ -90,7 +91,8 @@ CREATE TABLE grouping_runs (
     active        INTEGER NOT NULL DEFAULT 0
 );
 
--- automatic membership, with the reason each frame joined or started a group
+-- automatic membership, with the reason each frame joined or started a group.
+-- look_prev, look_first: cosine similarity of the model's vectors, in time+dinov2 runs
 CREATE TABLE auto_members (
     grouping_id INTEGER NOT NULL REFERENCES grouping_runs (grouping_id) ON DELETE CASCADE,
     photo_id    TEXT NOT NULL REFERENCES photos (photo_id),
@@ -100,7 +102,17 @@ CREATE TABLE auto_members (
     bits_prev   INTEGER,
     bits_first  INTEGER,
     reason      TEXT NOT NULL,
+    look_prev   REAL,
+    look_first  REAL,
     PRIMARY KEY (grouping_id, photo_id)
+);
+
+-- the look model's vector of each photo (384 float32, unit length), by model and source version (see looks.py)
+CREATE TABLE look_vectors (
+    photo_id TEXT NOT NULL REFERENCES photos (photo_id),
+    version  TEXT NOT NULL,
+    vector   BLOB NOT NULL,
+    PRIMARY KEY (photo_id, version)
 );
 
 -- photos the user placed by hand; these win over automatic groups
@@ -159,6 +171,22 @@ UPGRADES = {
         "CREATE TABLE exports (export_id INTEGER PRIMARY KEY, at TEXT NOT NULL, file TEXT NOT NULL, "
         "rows INTEGER NOT NULL, missing INTEGER NOT NULL, sha256 TEXT NOT NULL)",
     ],
+    3: [
+        # the look model: a third grouping method, its similarities per member and its vectors. the method check
+        # widens by copying the table; columns are named, as a v1 project has lanes last
+        "CREATE TABLE grouping_runs_v4 (grouping_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, method TEXT NOT NULL "
+        "CHECK (method IN ('time', 'time+phash', 'time+dinov2')), settings TEXT NOT NULL, hash_version TEXT, "
+        "clock_offsets TEXT NOT NULL, lanes TEXT, app_version TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0)",
+        "INSERT INTO grouping_runs_v4 (grouping_id, created_at, method, settings, hash_version, clock_offsets, lanes, "
+        "app_version, active) SELECT grouping_id, created_at, method, settings, hash_version, clock_offsets, lanes, "
+        "app_version, active FROM grouping_runs",
+        "DROP TABLE grouping_runs",
+        "ALTER TABLE grouping_runs_v4 RENAME TO grouping_runs",
+        "ALTER TABLE auto_members ADD COLUMN look_prev REAL",
+        "ALTER TABLE auto_members ADD COLUMN look_first REAL",
+        "CREATE TABLE look_vectors (photo_id TEXT NOT NULL REFERENCES photos (photo_id), version TEXT NOT NULL, "
+        "vector BLOB NOT NULL, PRIMARY KEY (photo_id, version))",
+    ],
 }
 
 
@@ -211,16 +239,27 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def _upgrade(conn: sqlite3.Connection, version: int) -> None:
-    """all steps in one transaction, so an interrupted upgrade leaves the project as it was."""
+    """all steps in one transaction, so an interrupted upgrade leaves the project as it was.
+
+    foreign keys are off meanwhile: dropping a copied table would otherwise delete the rows that point at it
+    (auto_members at grouping_runs); they are checked before the commit.
+    """
     if version == SCHEMA_VERSION:
         return
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        while version != SCHEMA_VERSION:
-            for statement in UPGRADES[version]:
-                conn.execute(statement)
-            version += 1
-        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            while version != SCHEMA_VERSION:
+                for statement in UPGRADES[version]:
+                    conn.execute(statement)
+                version += 1
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+            broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if broken:
+                raise sqlite3.IntegrityError(f"{len(broken)} rows point at rows that are gone, e.g. {tuple(broken[0])}")
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 class FolderLock:
