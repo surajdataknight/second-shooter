@@ -24,6 +24,10 @@ interface Args {
   rotated?: string; // review: a photo stored on its side (exif orientation 6)
   single?: string; // review: a photo alone in its group
   photo?: string; // compare_one: the photo to open
+  split?: string; // demo_edit: the photo to split a group at
+  merge?: string; // demo_edit: the first photo of a group to merge into the group above
+  pair?: string; // demo_edit: kept on the sheet, then compared with the next photo of its group, which is kept too
+  keep?: string[]; // demo_edit: more photos to keep on the sheet
 }
 
 interface Snapshot {
@@ -138,18 +142,21 @@ async function menu(id: string): Promise<void> {
   await until("document.body.dataset.pending === '0'");
 }
 
-// scrolls through the whole sheet and lists every tile and header the page drew on the way
-async function scan(): Promise<{ order: string[]; groupOf: Record<string, number>; headers: { text: string; manual: boolean }[] }> {
+// scrolls through the whole sheet and lists every tile, header and keep mark the page drew on the way
+async function scan(): Promise<{
+  order: string[]; groupOf: Record<string, number>; headers: { text: string; manual: boolean }[]; kept: string[];
+}> {
   return js(`(() => {
     const s = document.getElementById('sheet');
     const keep = s.scrollTop;
-    const order = [], groupOf = {}, headers = [];
+    const order = [], groupOf = {}, headers = [], keptOf = {};
     for (let top = 0; ; top += Math.max(1, s.clientHeight - 200)) {
       s.scrollTop = top;
       s.dispatchEvent(new Event('scroll'));
       for (const t of document.querySelectorAll('.tile')) {
         order[Number(t.dataset.i)] = t.dataset.pid;
         groupOf[t.dataset.pid] = Number(t.dataset.g);
+        keptOf[t.dataset.pid] = t.classList.contains('kept');
       }
       for (const h of document.querySelectorAll('.header')) {
         headers[Number(h.dataset.g)] = { text: h.textContent, manual: h.classList.contains('manual') };
@@ -158,8 +165,15 @@ async function scan(): Promise<{ order: string[]; groupOf: Record<string, number
     }
     s.scrollTop = keep;
     s.dispatchEvent(new Event('scroll'));
-    return { order, groupOf, headers };
+    return { order, groupOf, headers, kept: order.filter((p) => keptOf[p]) };
   })()`);
+}
+
+async function failedList(): Promise<string> {
+  await menu('failed');
+  const text = await js<string>("document.getElementById('failed-list').textContent");
+  await js("document.getElementById('failed-dialog').close()");
+  return text;
 }
 
 async function shot(name: string): Promise<void> {
@@ -413,6 +427,44 @@ const scenarios: Record<string, () => Promise<void>> = {
     while (shown.length === 0 && Date.now() < end) await sleep(20);
     out.exported = { choices, shown, view: await snap() };
     await shot('review');
+  },
+
+  // the demo, first sitting: the import, two groups put right, a pair kept by comparing, more keeps on the sheet;
+  // then the window closes
+  async demo_edit() {
+    await idle();
+    out.first = await snap();
+    out.scan = await scan();
+    out.failed = await failedList();
+    await goTo(args.split!);
+    await key('s');
+    await goTo(args.merge!);
+    await key('m');
+    await goTo(args.pair!);
+    await key('k');
+    await key('Enter');
+    out.pair = await shown2();
+    await key('2');
+    out.pairKept = await compareView();
+    await key('Escape');
+    for (const pid of args.keep!) {
+      await goTo(pid);
+      await key('k');
+    }
+    out.edited = await scan();
+    out.view = await snap();
+  },
+
+  // second sitting: the same project opened again, then the export
+  async demo_check() {
+    await idle();
+    out.first = await snap();
+    out.scan = await scan();
+    out.failed = await failedList();
+    await key('E', ['control']);
+    const end = Date.now() + 10_000;
+    while (shown.length === 0 && Date.now() < end) await sleep(20);
+    out.exported = { choices, shown, view: await snap() };
   },
 
   // one photo opened in the compare view
